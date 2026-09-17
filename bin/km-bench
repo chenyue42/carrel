@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""km-bench — does recall find the right item? A retrieval benchmark with no LLM in the loop.
+
+  bin/km-bench [bench/questions.jsonl] [--k 5]
+
+Each line: {"q": "<question in plain words>", "expect": ["0033", ...]}.
+For each question the words are searched at the three levels km find uses (digest lines, summaries,
+originals) plus a bag-of-words ranking over digest+summary text, and the benchmark reports at which
+level the expected id appears and its rank. Run it after any change to how digests are written or
+how km find works; a drop is a regression in the impression layer. Deterministic, seconds, free.
+"""
+import os, sys, re, json, math, importlib.util
+from importlib.machinery import SourceFileLoader
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+loader = SourceFileLoader("km", os.path.join(ROOT, "bin", "km"))
+spec = importlib.util.spec_from_loader("km", loader); km = importlib.util.module_from_spec(spec); loader.exec_module(km)
+_UNUSED = set("the a an of in on to and or for with by is are was were be that this which what how when does do did into from as at it its their over per about vs than not no one each".split())
+
+def words(q): return km.query_words(q)
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    k = int(sys.argv[sys.argv.index("--k") + 1]) if "--k" in sys.argv else 5
+    path = args[0] if args else os.path.join(ROOT, "bench", "questions.jsonl")
+    qs = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+    items = km.items(); docs = {}
+    for i in items:
+        _, body = km.read_fm(os.path.join(i["_dir"], "summary.md"))
+        head = f"{i.get('title','')} {i.get('tags','')} {i.get('digest','')}".lower()
+        docs[i["id"]] = (head, body.lower(), i)
+    levels = {"digest": 0, "summary": 0, "original": 0, "miss": 0}; ranks = []
+    print(f"{'level':8} {'rank':>4}  question")
+    for q in qs:
+        ws = words(q["q"]); exp = set(q["expect"])
+        hit_level = "miss"
+        for lvl in ("digest", "summary", "original"):
+            found = set()
+            for cid, (h, b, i) in docs.items():
+                if lvl == "digest" and all(w in h for w in ws): found.add(cid)
+                elif lvl == "summary" and all(w in b for w in ws): found.add(cid)
+                elif lvl == "original" and km.grep_item(i, ws, max_lines=1): found.add(cid)
+            if found & exp: hit_level = lvl; break
+        levels[hit_level] += 1
+        ranked = [i["id"] for i, _ in km.rank_items(ws, items, n=max(k, 10))]   # the same ranking km find falls back to
+        rank = next((r + 1 for r, cid in enumerate(ranked) if cid in exp), None)
+        ranks.append(rank)
+        flag = "" if rank and rank <= k else "  <-- not in top-%d" % k
+        print(f"{hit_level:8} {str(rank or '-'):>4}  {q['q'][:70]}{flag}")
+    n = len(qs); hit = sum(1 for r in ranks if r and r <= k); mrr = sum(1 / r for r in ranks if r) / n
+    print(f"\n{n} questions: found at digest {levels['digest']}, summary {levels['summary']}, original {levels['original']}, miss {levels['miss']}")
+    print(f"rank@{k}: {hit}/{n} = {hit/n:.0%}   MRR: {mrr:.2f}")
+
+if __name__ == "__main__": main()

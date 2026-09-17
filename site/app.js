@@ -1,0 +1,291 @@
+"use strict";
+(() => {
+  const $ = (s) => document.querySelector(s);
+  const main = $("#main"), nav = $("#nav");
+  let M = null;            // manifest
+  let byId = new Map();    // id -> item
+  let searchIndex = null;  // [{id, text}]
+  const textCache = new Map();
+
+  // ---------- helpers ----------
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const enc = (p) => p.split("/").map(encodeURIComponent).join("/");
+  const fmtSize = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : n > 1024 ? Math.round(n / 1024) + " KB" : n + " B";
+  const stripFm = (t) => t.replace(/^---\n[\s\S]*?\n---\n?/, "");
+  const areaOf = (p) => M.areas.find((a) => a.path === p);
+
+  async function fetchText(url) {
+    if (textCache.has(url)) return textCache.get(url);
+    const r = await fetch(url, { cache: "no-cache" });
+    if (!r.ok) throw new Error(`${r.status} ${url}`);
+    const t = await r.text();
+    textCache.set(url, t);
+    return t;
+  }
+
+  function renderMd(text) {
+    const html = DOMPurify.sanitize(marked.parse(text, { gfm: true }));
+    const box = document.createElement("div");
+    box.className = "md";
+    box.innerHTML = html;
+    linkIds(box);
+    return box;
+  }
+
+  // turn 4-digit item ids in prose into links
+  function linkIds(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => n.parentElement.closest("a, pre") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    const re = /\b(0\d{3})\b/g;
+    for (const n of nodes) {
+      const t = n.nodeValue;
+      if (!re.test(t)) continue;
+      re.lastIndex = 0;
+      const frag = document.createDocumentFragment();
+      let last = 0, m;
+      while ((m = re.exec(t))) {
+        if (!byId.has(m[1])) continue;
+        frag.append(t.slice(last, m.index));
+        const a = document.createElement("a");
+        a.href = `#/item/${m[1]}`;
+        a.textContent = m[1];
+        a.title = byId.get(m[1]).title;
+        frag.append(a);
+        last = m.index + m[1].length;
+      }
+      if (last === 0) continue;
+      frag.append(t.slice(last));
+      n.replaceWith(frag);
+    }
+  }
+
+  function crumbs(areaPath, extra) {
+    const parts = areaPath ? areaPath.split("/") : [];
+    let acc = "";
+    const links = ['<a href="#/">Library</a>'];
+    for (const p of parts) {
+      acc = acc ? `${acc}/${p}` : p;
+      links.push(`<a href="#/area/${enc(acc)}">${esc(p)}</a>`);
+    }
+    if (extra) links.push(esc(extra));
+    return `<div class="crumbs">${links.join(" / ")}</div>`;
+  }
+
+  function itemCard(it, showArea) {
+    const tags = it.tags.slice(0, 6).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
+    return `<article class="card">
+      <div class="meta"><span class="id">${esc(it.id)}</span><span>${esc(it.date)}</span>${showArea ? `<a href="#/area/${enc(it.area)}">${esc(it.area)}</a>` : ""}</div>
+      <h3><a href="#/item/${esc(it.id)}">${esc(it.title)}</a></h3>
+      <p>${esc(it.digest)}</p>
+      ${tags ? `<div class="tags">${tags}</div>` : ""}
+    </article>`;
+  }
+
+  function linksBlock(it) {
+    const row = (label, ids) => ids.length ? `<div><b>${label}</b> ${ids.map((id) => byId.get(id) ? `<a href="#/item/${id}" title="${esc(byId.get(id).title)}">${id}</a>` : "").join(" ")}</div>` : "";
+    const h = row("Links to", it.links_out || []) + row("Linked from", it.links_in || []);
+    return h ? `<div class="card" style="padding:8px 14px;font-size:14px;margin-bottom:6px">${h}</div>` : "";
+  }
+
+  function areaCard(a) {
+    const recent = a.recent.map((id) => byId.get(id)).filter(Boolean)
+      .map((it) => `<a href="#/item/${esc(it.id)}">${esc(it.id)}</a> ${esc(it.title)}`).join("<br>");
+    return `<article class="card">
+      <div class="meta"><span>${a.count} item${a.count === 1 ? "" : "s"}</span>${a.last ? `<span>last ${esc(a.last)}</span>` : ""}</div>
+      <h3><a href="#/area/${enc(a.path)}">${esc(a.path)}</a></h3>
+      <p class="muted">${esc(a.about)}</p>
+      ${recent ? `<p style="font-size:14px">${recent}</p>` : ""}
+    </article>`;
+  }
+
+  function setActive(path) {
+    nav.querySelectorAll("a").forEach((a) => a.classList.toggle("active", a.dataset.path === path));
+  }
+
+  // ---------- nav ----------
+  function buildNav() {
+    const top = M.areas.filter((a) => !a.path.includes("/"));
+    let h = `<h4>Areas</h4>`;
+    for (const a of top) {
+      h += `<a href="#/area/${enc(a.path)}" data-path="${esc(a.path)}"><span>${esc(a.path)}</span><span class="count">${a.count}</span></a>`;
+      for (const s of M.areas.filter((x) => x.path.startsWith(a.path + "/"))) {
+        h += `<a class="sub" href="#/area/${enc(s.path)}" data-path="${esc(s.path)}"><span>${esc(s.path.slice(a.path.length + 1))}</span><span class="count">${s.count}</span></a>`;
+      }
+    }
+    h += `<h4>System</h4>`;
+    for (const d of M.docs) h += `<a href="#/doc/${enc(d.path)}" data-path="doc:${esc(d.path)}"><span>${esc(d.title)}</span></a>`;
+    nav.innerHTML = h;
+  }
+
+  // ---------- views ----------
+  function viewHome() {
+    const top = M.areas.filter((a) => !a.path.includes("/"));
+    const recent = [...M.items].sort((a, b) => b.id.localeCompare(a.id)).slice(0, 8);
+    main.innerHTML = `
+      <h1>Library</h1>
+      <p class="about">Everything the agent knows, as files. Each item has a one-sentence digest, a one-page summary, and the untouched original.</p>
+      <div class="stats">
+        <div class="stat"><b>${M.items.length}</b>items</div>
+        <div class="stat"><b>${M.areas.length}</b>areas</div>
+        <div class="stat"><b>${esc(M.generated.slice(0, 10))}</b>last built</div>
+      </div>
+      <h2>Areas</h2><div class="cards">${top.map(areaCard).join("")}</div>
+      <h2>Recently added</h2><div class="cards">${recent.map((i) => itemCard(i, true)).join("")}</div>`;
+    setActive(null);
+  }
+
+  function viewArea(path) {
+    const a = areaOf(path);
+    if (!a) return viewMissing(`No area "${path}".`);
+    const subs = M.areas.filter((x) => x.parent === path);
+    const its = M.items.filter((i) => i.area === path).sort((x, y) => x.id.localeCompare(y.id));
+    main.innerHTML = `${crumbs(path.split("/").slice(0, -1).join("/"), null)}
+      <h1>${esc(path)}</h1>
+      <p class="about">${esc(a.about)}</p>
+      ${subs.length ? `<h2>Sub-areas</h2><div class="cards">${subs.map(areaCard).join("")}</div>` : ""}
+      ${its.length ? `<h2>Items (${its.length})</h2><div class="cards">${its.map((i) => itemCard(i, false)).join("")}</div>` : ""}
+      ${!subs.length && !its.length ? `<p class="muted">This area is empty.</p>` : ""}`;
+    setActive(path);
+  }
+
+  async function viewItem(id, tab) {
+    const it = byId.get(id);
+    if (!it) return viewMissing(`No item ${id}.`);
+    tab = tab || "summary";
+    const base = `#/item/${id}`;
+    const orig = it.files.find((f) => f.name.startsWith("original."));
+    const tabs = [["summary", "Summary"], ["original", "Original"], ["files", `Files (${it.files.length})`]]
+      .map(([k, label]) => `<a href="${base}${k === "summary" ? "" : "/" + k}" class="${k === tab ? "active" : ""}">${label}</a>`).join("");
+    main.innerHTML = `${crumbs(it.area, id)}
+      <h1>${esc(it.title)}</h1>
+      <div class="card" style="padding:10px 14px"><div class="meta">
+        <span class="id">${esc(it.id)}</span><span>${esc(it.date)}</span>
+        ${it.source ? `<span>source: ${/^https?:/.test(it.source) ? `<a href="${esc(it.source)}" target="_blank" rel="noopener">${esc(it.source)}</a>` : esc(it.source)}</span>` : ""}
+      </div><div class="tags">${it.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div></div>
+      ${it.status === "superseded" ? `<div class="digest" style="border-color:#c0392b">Superseded by <a href="#/item/${esc(it.superseded_by)}">${esc(it.superseded_by)}</a>. Kept for the record.</div>` : ""}
+      <div class="digest">${esc(it.digest)}</div>
+      ${linksBlock(it)}
+      <nav class="tabs">${tabs}</nav>
+      <div id="body"><p class="muted">Loading…</p></div>`;
+    setActive(it.area);
+    const body = $("#body");
+    try {
+      if (tab === "files") {
+        body.innerHTML = `<ul class="files">${it.files.map((f) =>
+          `<li><a href="${enc(it.dir)}/${encodeURIComponent(f.name)}" target="_blank" rel="noopener">${esc(f.name)}</a><span class="muted">${f.skipped ? "too large for the site" : fmtSize(f.size)}</span></li>`).join("")}</ul>`;
+        return;
+      }
+      const f = tab === "original" ? orig : it.files.find((x) => x.name === "summary.md");
+      if (!f) { body.innerHTML = `<p class="muted">No ${tab} file.</p>`; return; }
+      const url = `${enc(it.dir)}/${encodeURIComponent(f.name)}`;
+      if (/\.(md|markdown)$/i.test(f.name)) {
+        let t = await fetchText(url);
+        if (tab === "summary") t = stripFm(t);
+        body.replaceChildren(renderMd(t));
+      } else if (/\.(txt|json|csv|py|js|log)$/i.test(f.name)) {
+        const pre = document.createElement("pre");
+        pre.textContent = await fetchText(url);
+        body.replaceChildren(pre);
+      } else if (/\.pdf$/i.test(f.name)) {
+        body.innerHTML = `<p><a href="${url}" target="_blank" rel="noopener">Open ${esc(f.name)}</a></p><iframe src="${url}" style="width:100%;height:80vh;border:1px solid var(--line);border-radius:8px"></iframe>`;
+      } else {
+        body.innerHTML = `<p><a href="${url}" target="_blank" rel="noopener">Download ${esc(f.name)}</a></p>`;
+      }
+    } catch (e) {
+      body.innerHTML = `<p class="muted">Could not load: ${esc(e.message)}</p>`;
+    }
+  }
+
+  async function viewDoc(path) {
+    const d = M.docs.find((x) => x.path === path);
+    if (!d) return viewMissing(`No document "${path}".`);
+    main.innerHTML = `${crumbs("", d.title)}<div id="body"><p class="muted">Loading…</p></div>`;
+    setActive("doc:" + path);
+    try { $("#body").replaceChildren(renderMd(await fetchText(enc(path)))); }
+    catch (e) { $("#body").innerHTML = `<p class="muted">Could not load: ${esc(e.message)}</p>`; }
+  }
+
+  async function viewSearch(q) {
+    $("#q").value = q;
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    main.innerHTML = `${crumbs("", "Search")}<h1>Search: ${esc(q)}</h1><div id="body"><p class="muted">Searching…</p></div>`;
+    setActive(null);
+    if (!words.length) { $("#body").innerHTML = ""; return; }
+    if (!searchIndex) {
+      try { searchIndex = new Map((await (await fetch("search.json")).json()).map((r) => [r.id, r.text])); }
+      catch { searchIndex = new Map(); }
+    }
+    const scored = [];
+    for (const it of M.items) {
+      const head = `${it.id} ${it.title} ${it.tags.join(" ")} ${it.digest} ${it.area}`.toLowerCase();
+      const body = searchIndex.get(it.id) || "";
+      let score = 0, ok = true;
+      for (const w of words) {
+        const inHead = head.includes(w), inBody = body.includes(w);
+        if (!inHead && !inBody) { ok = false; break; }
+        score += inHead ? 3 : 1;
+      }
+      if (ok) scored.push([score, it]);
+    }
+    scored.sort((a, b) => b[0] - a[0] || b[1].id.localeCompare(a[1].id));
+    $("#body").innerHTML = scored.length
+      ? `<p class="muted">${scored.length} item${scored.length === 1 ? "" : "s"}; title, tag and digest matches rank first.</p><div class="cards">${scored.map(([, it]) => itemCard(it, true)).join("")}</div>`
+      : `<p class="muted">No items match every word.</p>`;
+  }
+
+  function viewMissing(msg) {
+    main.innerHTML = `${crumbs("", "Not found")}<h1>Not found</h1><p class="muted">${esc(msg)}</p>`;
+  }
+
+  // ---------- routing ----------
+  function route() {
+    document.body.classList.remove("nav-open");
+    const h = decodeURIComponent(location.hash.replace(/^#\/?/, ""));
+    const [kind, ...rest] = h.split("/");
+    window.scrollTo(0, 0);
+    if (!kind) return viewHome();
+    if (kind === "area") return viewArea(rest.join("/"));
+    if (kind === "item") return viewItem(rest[0], rest[1]);
+    if (kind === "doc") return viewDoc(rest.join("/"));
+    if (kind === "search") return viewSearch(rest.join("/"));
+    viewMissing(`Unknown page "${h}".`);
+  }
+
+  // ---------- theme ----------
+  function initTheme() {
+    let saved = null;
+    try { saved = localStorage.getItem("theme"); } catch {}
+    if (saved) document.documentElement.dataset.theme = saved;
+    $("#theme").addEventListener("click", () => {
+      const cur = document.documentElement.dataset.theme
+        || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      const next = cur === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      try { localStorage.setItem("theme", next); } catch {}
+    });
+  }
+
+  async function init() {
+    initTheme();
+    $("#menu").addEventListener("click", () => document.body.classList.toggle("nav-open"));
+    $("#search-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      location.hash = `#/search/${encodeURIComponent($("#q").value.trim())}`;
+    });
+    try {
+      M = await (await fetch("manifest.json", { cache: "no-cache" })).json();
+    } catch (e) {
+      main.innerHTML = `<p class="muted">Could not load the library manifest: ${esc(e.message)}</p>`;
+      return;
+    }
+    byId = new Map(M.items.map((i) => [i.id, i]));
+    if (M.title) { $("#brand").textContent = M.title; document.title = M.title; }
+    buildNav();
+    addEventListener("hashchange", route);
+    route();
+  }
+  init();
+})();

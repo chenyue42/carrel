@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""km-fetch — fetch outside material straight into the library.
+
+  bin/km-fetch arxiv <id>  --area A/B --title "T" [--tags a,b]     paper: HTML text -> original.md, PDF -> paper.pdf
+  bin/km-fetch html  <url> --area A/B --title "T" [--tags a,b]     web page: stripped text -> original.md
+  bin/km-fetch raw   <url> --area A/B --title "T" [--tags a,b]     raw file (e.g. a README) -> original.md
+  bin/km-fetch manifest <file.json>                                 many items: [{"title":..,"spec":[kind,ref,area,title,tags]},..]
+
+Prints the new item directory. summary.md is left as a stub for the master or a librarian to write,
+then run bin/km digest. Uses only the Python stdlib."""
+import sys, os, re, subprocess, urllib.request, html
+from html.parser import HTMLParser
+ROOT=os.path.dirname(os.path.dirname(os.path.abspath(__file__))); DL=os.path.join(ROOT,".cache","fetch"); os.makedirs(DL, exist_ok=True)
+UA={"User-Agent":"Mozilla/5.0 (X11; Linux x86_64) carrel-fetch/1.0"}
+
+def get(url, timeout=60):
+    req=urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r: return r.read()
+
+class T(HTMLParser):
+    BLOCK={"p","div","section","article","li","ul","ol","tr","table","br","h1","h2","h3","h4","h5","h6","figure","figcaption","blockquote","pre","header","footer","main","dd","dt"}
+    SKIP={"script","style","nav","noscript","svg","button","form","iframe"}
+    def __init__(s): super().__init__(); s.out=[]; s.skip=0; s.h=None
+    def handle_starttag(s,tag,attrs):
+        a=dict(attrs)
+        if tag in s.SKIP: s.skip+=1; return
+        if tag=="math": s.skip+=1; s.out.append(" "+a.get("alttext","")+" "); return
+        if tag in ("h1","h2","h3","h4","h5","h6"): s.out.append("\n\n"+"#"*int(tag[1])+" ")
+        elif tag in ("li",): s.out.append("\n- ")
+        elif tag in ("td","th"): s.out.append(" | ")
+        elif tag in s.BLOCK: s.out.append("\n\n")
+    def handle_endtag(s,tag):
+        if tag in s.SKIP or tag=="math":
+            if s.skip: s.skip-=1
+            return
+        if tag in s.BLOCK: s.out.append("\n")
+    def handle_data(s,d):
+        if not s.skip: s.out.append(d)
+def to_text(b):
+    t=T(); t.feed(b.decode("utf-8","replace")); s="".join(t.out)
+    s=re.sub(r"[ \t\r\f\v]+"," ",s); s=re.sub(r" *\n *","\n",s); s=re.sub(r"\n{3,}","\n\n",s)
+    return s.strip()+"\n"
+
+def arxiv_text(aid):
+    for u in (f"https://arxiv.org/html/{aid}", f"https://ar5iv.labs.arxiv.org/html/{aid}"):
+        try:
+            b=get(u)
+        except Exception as e: print("  miss",u,e); continue
+        txt=to_text(b)
+        if len(txt)>15000 and "No HTML" not in txt[:3000]: return txt,u
+        print("  too small / no html:",u,len(txt))
+    b=get(f"https://arxiv.org/abs/{aid}"); return "[ABSTRACT PAGE ONLY — full text is in paper.pdf next to this file]\n\n"+to_text(b), f"https://arxiv.org/abs/{aid}"
+
+def km_add(path, area, title, tags, source):
+    r=subprocess.run([ROOT+"/bin/km","add",path,"--area",area,"--title",title,"--tags",tags,"--source",source,"--ext","md"],capture_output=True,text=True,cwd=ROOT)
+    if r.returncode: print(r.stdout,r.stderr); sys.exit(1)
+    return r.stdout.strip().splitlines()[-1]
+
+def do(kind, ref, area, title, tags):
+    print("==",title)
+    key=re.sub(r"[^A-Za-z0-9]+","_",ref)[-40:]
+    if kind=="arxiv":
+        txt,src=arxiv_text(ref); tp=f"{DL}/{key}.md"; open(tp,"w").write(f"# {title}\n\nsource: https://arxiv.org/abs/{ref}  (text from {src})\n\n"+txt)
+        d=km_add(tp,area,title,tags,f"https://arxiv.org/abs/{ref}")
+        try: open(d+"/paper.pdf","wb").write(get(f"https://arxiv.org/pdf/{ref}")); print("  pdf ok")
+        except Exception as e: print("  pdf failed",e)
+    elif kind=="html":
+        b=get(ref); txt=to_text(b); tp=f"{DL}/{key}.md"; open(tp,"w").write(f"# {title}\n\nsource: {ref}\n\n"+txt)
+        d=km_add(tp,area,title,tags,ref)
+    elif kind=="raw":
+        b=get(ref).decode("utf-8","replace"); tp=f"{DL}/{key}.md"; open(tp,"w").write(f"# {title}\n\nsource: {ref}\n\n"+b)
+        d=km_add(tp,area,title,tags,ref)
+    print("  ->",d); return d
+
+if __name__=="__main__":
+    import json, argparse
+    if len(sys.argv)>1 and sys.argv[1]!="manifest":
+        ap=argparse.ArgumentParser(); ap.add_argument("kind",choices=["arxiv","html","raw"]); ap.add_argument("ref")
+        ap.add_argument("--area",required=True); ap.add_argument("--title",required=True); ap.add_argument("--tags",default="")
+        a=ap.parse_args(); do(a.kind,a.ref,a.area,a.title,a.tags); sys.exit(0)
+    if len(sys.argv)<3: print(__doc__); sys.exit(1)
+    man=json.load(open(sys.argv[2]))
+    done=[]
+    for it in man:
+        try: done.append((it["title"],do(*it["spec"])))
+        except Exception as e: print("  FAILED",it["title"],e)
+    print("\nDONE"); [print(t,"|",d) for t,d in done]

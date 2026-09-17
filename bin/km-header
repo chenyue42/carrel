@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""km-header — what the agent should see at session start and on every turn (wire it to your agent's hooks, or run it yourself).
+
+  bin/km-header start   at session start / resume / after compaction: root digest, playbook, recently touched items, inbox
+  bin/km-header turn    on every prompt: one-line ledger plus an inbox alert if needed
+"""
+import os, sys, subprocess, datetime, re
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+KB = os.path.join(ROOT, "knowledge"); RECENT = os.path.join(KB, ".recent"); LOG = os.path.join(KB, "LOG.md")
+
+def sh(*cmd):
+    try: return subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, timeout=20).stdout.strip()
+    except Exception: return ""
+
+def cat(p): return open(p, encoding="utf-8").read().strip() if os.path.exists(p) else ""
+
+def recent(n=8):
+    ids = [l.strip() for l in cat(RECENT).splitlines() if l.strip()][-n:]
+    if not ids: return ""
+    titles = {}
+    for line in sh(os.path.join(ROOT, "bin", "km"), "ls").splitlines():
+        m = re.match(r"(\d{4})\s+\S+\s+\S+\s+(.*?)\s+\[", line)
+        if m: titles[m.group(1)] = m.group(2)[:70]
+    return "; ".join(f"{i} {titles.get(i, '?')}" for i in reversed(ids))
+
+def filed_today():
+    today = datetime.date.today().isoformat()
+    return sum(1 for l in cat(LOG).splitlines() if l.startswith(f"## [{today}") and "] add |" in l)
+
+def uncommitted():
+    out = sh("git", "status", "--porcelain")
+    return len(out.splitlines()) if out else 0
+
+def start():
+    print("[carrel] library at a glance (root digest):"); print(cat(os.path.join(ROOT, "DIGEST.md")))
+    pb = cat(os.path.join(ROOT, "PLAYBOOK.md"))
+    if pb: print(); print("[carrel] playbook (lessons; edit by delta with bin/km playbook):"); print(pb)
+    r = recent()
+    if r: print(); print(f"[carrel] recently touched items: {r}")
+    print(); print("[carrel] inbox:"); print(sh(os.path.join(ROOT, "bin", "km"), "inbox"))
+
+def turn():
+    km = os.path.join(ROOT, "bin", "km")
+    inbox = sh(km, "inbox"); n_inbox = 0 if inbox.startswith("inbox empty") else len(inbox.splitlines())
+    n_items = len(sh(km, "ls").splitlines())
+    dg = cat(os.path.join(ROOT, "DIGEST.md")); pb = cat(os.path.join(ROOT, "PLAYBOOK.md"))
+    print(f"[carrel] items={n_items} filed-today={filed_today()} inbox={n_inbox} uncommitted-files={uncommitted()} "
+          f"digest~{len(dg)//4}tok playbook~{len(pb)//4}tok")
+    if n_inbox: print("[carrel] INBOX HAS NEW MATERIAL — sort it first:"); print(inbox)
+
+if __name__ == "__main__":
+    {"start": start, "turn": turn}.get(sys.argv[1] if len(sys.argv) > 1 else "", lambda: print(__doc__))()

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""site-setup — one-time (and re-runnable) setup of GitHub sync + Cloudflare Pages site.
+
+  bin/site-setup check    validate keys and report what exists; changes nothing
+  bin/site-setup apply    create/update: private GitHub repo, Actions secrets, Pages project,
+                          Cloudflare Access login in front of the site, then push main
+  bin/site-setup status   show the latest Cloudflare deployments and whether HEAD is live
+
+Reads $CARREL_SECRETS or ~/.config/carrel/secrets.env (chmod 600, never committed). Every step is idempotent.
+Keys: GITHUB_TOKEN, GITHUB_REPO, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, CF_PAGES_PROJECT, ACCESS_EMAILS (see docs/publishing.md).
+"""
+import os, sys, json, shutil, subprocess, urllib.request, urllib.error
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SECRETS = os.path.expanduser(os.environ.get("CARREL_SECRETS", "~/.config/carrel/secrets.env"))
+GH = shutil.which("gh") or os.path.expanduser("~/.local/bin/gh")
+CF = "https://api.cloudflare.com/client/v4"
+
+def load():
+    if not os.path.exists(SECRETS): sys.exit(f"missing {SECRETS}")
+    env = {}
+    for line in open(SECRETS):
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1); env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+def say(ok, msg): print(("  ok   " if ok else "  FAIL ") + msg)
+
+# ---------- GitHub (via gh) ----------
+def gh(env, *args, input=None, check=True):
+    e = dict(os.environ, GH_TOKEN=env["GITHUB_TOKEN"], GH_PROMPT_DISABLED="1")
+    r = subprocess.run([GH, *args], input=input, capture_output=True, text=True, env=e, cwd=ROOT)
+    if check and r.returncode: raise RuntimeError(f"gh {' '.join(args[:3])}: {r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+def git(*args, check=True):
+    r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=ROOT)
+    if check and r.returncode: raise RuntimeError(f"git {' '.join(args[:2])}: {r.stderr.strip()}")
+    return r
+
+# ---------- Cloudflare REST ----------
+def cf(env, method, path, body=None):
+    req = urllib.request.Request(CF + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {env['CLOUDFLARE_API_TOKEN']}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r: return json.load(r)
+    except urllib.error.HTTPError as e:
+        try: return json.load(e)
+        except Exception: return {"success": False, "errors": [{"code": e.code, "message": str(e)}]}
+
+def cf_err(r): return "; ".join(f"{x.get('code')}: {x.get('message')}" for x in r.get("errors", [])) or "unknown error"
+
+def check(env):
+    problems = 0
+    need = ["GITHUB_TOKEN", "GITHUB_REPO", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN", "CF_PAGES_PROJECT"]
+    for k in need:
+        if not env.get(k): say(False, f"{k} is empty in {SECRETS}"); problems += 1
+    if problems: return None
+    info = {}
+    print("GitHub")
+    r = gh(env, "api", "user", "--jq", ".login", check=False)
+    if r.returncode: say(False, f"token rejected: {r.stderr.strip()}"); problems += 1
+    else:
+        info["login"] = r.stdout.strip(); say(True, f"authenticated as {info['login']}")
+        full = f"{info['login']}/{env['GITHUB_REPO']}"; info["repo"] = full
+        r = gh(env, "api", f"repos/{full}", "--jq", ".private", check=False)
+        if r.returncode: say(True, f"repo {full} does not exist yet (apply will create it, private)")
+        elif r.stdout.strip() != "true": say(False, f"repo {full} exists and is PUBLIC; make it private or pick another GITHUB_REPO"); problems += 1
+        else: say(True, f"repo {full} exists and is private")
+    print("Cloudflare")
+    acc = env["CLOUDFLARE_ACCOUNT_ID"]
+    v = cf(env, "GET", "/user/tokens/verify")
+    if not v.get("success"): v = cf(env, "GET", f"/accounts/{acc}/tokens/verify")
+    if not v.get("success"): say(False, f"API token rejected: {cf_err(v)}"); return None
+    say(True, "API token is active")
+    p = cf(env, "GET", f"/accounts/{acc}/pages/projects")
+    if not p.get("success"): say(False, f"cannot list Pages projects (needs Cloudflare Pages: Edit): {cf_err(p)}"); problems += 1
+    else:
+        proj = next((x for x in p["result"] if x["name"] == env["CF_PAGES_PROJECT"]), None)
+        info["subdomain"] = proj["subdomain"] if proj else None
+        say(True, f"Pages project {env['CF_PAGES_PROJECT']} " + (f"exists at https://{proj['subdomain']}" if proj else "does not exist yet (apply will create it)"))
+    o = cf(env, "GET", f"/accounts/{acc}/access/organizations")
+    if not o.get("success") or not o.get("result"):
+        say(False, "Zero Trust is not switched on, or the token lacks Access read permission: " + cf_err(o)); problems += 1
+    else: say(True, f"Zero Trust team domain {o['result'].get('auth_domain')}")
+    a = cf(env, "GET", f"/accounts/{acc}/access/apps")
+    if not a.get("success"): say(False, f"cannot read Access apps (needs Access: Apps and Policies: Edit): {cf_err(a)}"); problems += 1
+    else: say(True, "Access apps readable")
+    emails = [e.strip() for e in env.get("ACCESS_EMAILS", "").split(",") if e.strip()]
+    if not emails: say(False, "ACCESS_EMAILS is empty; the site would be public, so apply will refuse"); problems += 1
+    else: say(True, f"site will be restricted to: {', '.join(emails)}")
+    info["problems"] = problems
+    return info
+
+def apply(env):
+    info = check(env)
+    if not info or info["problems"]: sys.exit("\nfix the FAIL lines above, then run apply again")
+    acc, name, repo = env["CLOUDFLARE_ACCOUNT_ID"], env["CF_PAGES_PROJECT"], info["repo"]
+    emails = [e.strip() for e in env["ACCESS_EMAILS"].split(",") if e.strip()]
+    print("\nApplying")
+
+    # 1. Pages project
+    if not info.get("subdomain"):
+        r = cf(env, "POST", f"/accounts/{acc}/pages/projects", {"name": name, "production_branch": "main"})
+        if not r.get("success"): sys.exit(f"create Pages project: {cf_err(r)}")
+        info["subdomain"] = r["result"]["subdomain"]; say(True, f"created Pages project -> https://{info['subdomain']}")
+    sub = info["subdomain"]
+
+    # 2. Access: reusable allow policy + app covering production and preview URLs
+    include = [{"email": {"email": e}} for e in emails]
+    pols = cf(env, "GET", f"/accounts/{acc}/access/policies")
+    pname = f"{name} owners"
+    pol = next((x for x in pols.get("result") or [] if x.get("name") == pname), None)
+    body = {"name": pname, "decision": "allow", "include": include}
+    r = cf(env, "PUT", f"/accounts/{acc}/access/policies/{pol['id']}", body) if pol else cf(env, "POST", f"/accounts/{acc}/access/policies", body)
+    if not r.get("success"): sys.exit(f"Access policy: {cf_err(r)}")
+    pid = r["result"]["id"]; say(True, f"Access policy '{pname}' allows {', '.join(emails)}")
+    apps = cf(env, "GET", f"/accounts/{acc}/access/apps")
+    app = next((x for x in apps.get("result") or [] if x.get("name") == name), None)
+    body = {"name": name, "type": "self_hosted", "domain": sub,
+            "destinations": [{"type": "public", "uri": sub}, {"type": "public", "uri": f"*.{sub}"}],
+            "session_duration": "168h", "app_launcher_visible": False, "policies": [{"id": pid, "precedence": 1}]}
+    r = cf(env, "PUT", f"/accounts/{acc}/access/apps/{app['id']}", body) if app else cf(env, "POST", f"/accounts/{acc}/access/apps", body)
+    if not r.get("success"):
+        body.pop("destinations"); body["self_hosted_domains"] = [sub, f"*.{sub}"]
+        r = cf(env, "PUT", f"/accounts/{acc}/access/apps/{app['id']}", body) if app else cf(env, "POST", f"/accounts/{acc}/access/apps", body)
+    if not r.get("success"): sys.exit(f"Access app: {cf_err(r)}")
+    say(True, f"Access login required for {sub} and *.{sub}")
+
+    # 3. GitHub repo, secrets, variable
+    if gh(env, "api", f"repos/{repo}", check=False).returncode:
+        gh(env, "repo", "create", repo, "--private", "--description", "A carrel library: one agent, explicit inspectable memory")
+        say(True, f"created private repo {repo}")
+    gh(env, "secret", "set", "CLOUDFLARE_API_TOKEN", "--repo", repo, input=env["CLOUDFLARE_API_TOKEN"])
+    gh(env, "secret", "set", "CLOUDFLARE_ACCOUNT_ID", "--repo", repo, input=acc)
+    gh(env, "variable", "set", "CF_PAGES_PROJECT", "--repo", repo, "--body", name)
+    say(True, "Actions secrets and variable set")
+
+    # 4. remote with a credential helper that reads the token from the secrets file at push time
+    url = f"https://github.com/{repo}.git"
+    if git("remote", "get-url", "origin", check=False).returncode: git("remote", "add", "origin", url)
+    else: git("remote", "set-url", "origin", url)
+    helper = '!f() { test "$1" = get && . "%s" && echo username=x-access-token && echo "password=$GITHUB_TOKEN"; }; f' % SECRETS
+    git("config", "--local", "--replace-all", "credential.https://github.com.helper", "")
+    git("config", "--local", "--add", "credential.https://github.com.helper", helper)
+    git("config", "--local", "http.postBuffer", "524288000")
+    r = git("push", "-u", "origin", "main", check=False)
+    if r.returncode: sys.exit(f"push failed: {r.stderr.strip()}")
+    say(True, f"pushed main to {url}")
+    print(f"\nSite: https://{sub}  (first deploy takes 1-2 minutes; run `bin/site-setup status`)")
+
+def status(env):
+    """latest Cloudflare Pages deployments (the GitHub token need not read Actions)"""
+    r = cf(env, "GET", f"/accounts/{env['CLOUDFLARE_ACCOUNT_ID']}/pages/projects/{env['CF_PAGES_PROJECT']}/deployments")
+    if not r.get("success"): sys.exit(f"cannot list deployments: {cf_err(r)}")
+    head = git("rev-parse", "HEAD").stdout.strip()
+    for d in r["result"][:5]:
+        sha = ((d.get("deployment_trigger") or {}).get("metadata") or {}).get("commit_hash") or ""
+        st = d["latest_stage"]
+        print(f"{d['created_on'][:19]}  {st['name']:>7} {st['status']:<8} {sha[:7]}{' (HEAD)' if sha == head else ''}  {d['url']}")
+    if not any(((d.get("deployment_trigger") or {}).get("metadata") or {}).get("commit_hash") == head for d in r["result"]):
+        print(f"HEAD {head[:7]} not deployed yet (a GitHub Actions run takes about a minute after push)")
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "check"
+    env = load()
+    try:
+        {"check": lambda e: check(e), "apply": apply, "status": status}[cmd](env)
+    except KeyError: sys.exit(__doc__)
+    except RuntimeError as e: sys.exit(str(e))

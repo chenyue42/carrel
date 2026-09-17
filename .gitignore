@@ -1,0 +1,11 @@
+# local-only
+.claude/settings.local.json
+__pycache__/
+knowledge/.lock
+.lock
+.cache/
+_site/
+*.env
+.env*
+knowledge/.recent
+.DS_Store

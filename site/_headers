@@ -1,0 +1,10 @@
+/*
+  X-Robots-Tag: noindex, nofollow
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: same-origin
+/*.md
+  Content-Type: text/markdown; charset=utf-8
+/manifest.json
+  Cache-Control: no-cache
+/search.json
+  Cache-Control: no-cache

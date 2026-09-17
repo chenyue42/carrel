@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""km-site — build the library into a static website (stdlib only).
+
+  bin/km-site build [--out _site]     copy knowledge/ + system docs, write manifest.json and search.json
+  bin/km-site serve [--port 8000]     build, then serve locally at http://localhost:PORT
+
+The site is a single-page viewer (site/index.html, app.js, style.css) that reads manifest.json
+and renders the markdown files in the browser. Optionally deployed to Cloudflare Pages by
+.github/workflows/deploy-site.yml on every push to main (see docs/publishing.md).
+"""
+import os, sys, re, json, glob, shutil, argparse, datetime, importlib.util
+from importlib.machinery import SourceFileLoader
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+KB = os.path.join(ROOT, "knowledge")
+SRC = os.path.join(ROOT, "site")
+MAX_FILE = 25 * 1024 * 1024 - 1024          # Cloudflare Pages per-file limit is 25 MiB
+DOCS = [("DIGEST.md", "Root digest"), ("PLAYBOOK.md", "Playbook"), ("knowledge/LOG.md", "Log"), ("README.md", "README"), ("AGENTS.md", "AGENTS.md (agent rules)")]
+
+loader = SourceFileLoader("km", os.path.join(ROOT, "bin", "km"))
+spec = importlib.util.spec_from_loader("km", loader); km = importlib.util.module_from_spec(spec); loader.exec_module(km)
+
+def build(out, site_title="Library"):
+    out = os.path.abspath(out)
+    if os.path.isdir(out): shutil.rmtree(out)
+    shutil.copytree(SRC, out)
+    warnings, all_items = [], km.items()
+    links_out, links_in = km.link_graph(all_items)
+
+    # items + copy their files
+    items, search = [], []
+    for it in all_items:
+        d = it["_dir"]; rel = os.path.relpath(d, ROOT)
+        files = []
+        for f in sorted(os.listdir(d)):
+            p = os.path.join(d, f)
+            if not os.path.isfile(p) or f.startswith("."): continue
+            size = os.path.getsize(p); entry = {"name": f, "size": size}
+            if size > MAX_FILE:
+                entry["skipped"] = True; warnings.append(f"skipped {rel}/{f} ({size // 1048576} MB > 25 MiB)")
+            else:
+                os.makedirs(os.path.join(out, rel), exist_ok=True); shutil.copyfile(p, os.path.join(out, rel, f))
+            files.append(entry)
+        _, body = km.read_fm(os.path.join(d, "summary.md"))
+        items.append({"id": it.get("id", ""), "title": it.get("title", ""), "date": it.get("date", ""),
+                      "source": it.get("source", ""), "digest": it.get("digest", ""),
+                      "tags": [t.strip() for t in it.get("tags", "").split(",") if t.strip()],
+                      "area": it["_area"], "dir": rel, "files": files,
+                      "modified": it.get("modified", ""), "status": it.get("status", ""), "superseded_by": it.get("superseded_by", ""),
+                      "links_out": links_out.get(it["id"], []), "links_in": links_in.get(it["id"], [])})
+        search.append({"id": it.get("id", ""), "text": re.sub(r"\s+", " ", body).lower()})
+
+    # areas
+    areas = []
+    for a in km.areas():
+        its = [i for i in all_items if i["_area"] == a or i["_area"].startswith(a + "/")]
+        recent = sorted(its, key=lambda i: int(i.get("id", 0)))[-3:]
+        areas.append({"path": a, "parent": os.path.dirname(a), "about": km.about(a), "count": len(its),
+                      "last": max((i.get("date", "") for i in its), default=""),
+                      "recent": [i["id"] for i in reversed(recent)]})
+        for f in ("ABOUT.md", "DIGEST.md"):
+            p = os.path.join(KB, a, f)
+            if os.path.exists(p):
+                os.makedirs(os.path.join(out, "knowledge", a), exist_ok=True)
+                shutil.copyfile(p, os.path.join(out, "knowledge", a, f))
+
+    # system docs
+    docs = []
+    for name, title in DOCS + [(os.path.relpath(p, ROOT), "docs/" + os.path.basename(p)) for p in sorted(glob.glob(os.path.join(ROOT, "docs", "*.md")))]:
+        p = os.path.join(ROOT, name)
+        if os.path.exists(p):
+            os.makedirs(os.path.dirname(os.path.join(out, name)), exist_ok=True)
+            shutil.copyfile(p, os.path.join(out, name)); docs.append({"path": name, "title": title})
+
+    manifest = {"title": site_title, "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                "items": items, "areas": areas, "docs": docs}
+    json.dump(manifest, open(os.path.join(out, "manifest.json"), "w"), ensure_ascii=False)
+    json.dump(search, open(os.path.join(out, "search.json"), "w"), ensure_ascii=False)
+    n = sum(len(fs) for _, _, fs in os.walk(out)); size = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(out) for f in fs)
+    print(f"built {out}: {len(items)} items, {len(areas)} areas, {n} files, {size // 1048576} MB")
+    if n > 19000: warnings.append(f"{n} files; Cloudflare Pages allows 20,000 per deployment")
+    for w in warnings: print("warning:", w)
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build"); b.add_argument("--out", default=os.path.join(ROOT, "_site")); b.add_argument("--title", default=os.environ.get("CARREL_TITLE", "Library"), help="site name shown in the header")
+    s = sub.add_parser("serve"); s.add_argument("--out", default=os.path.join(ROOT, "_site")); s.add_argument("--port", type=int, default=8000); s.add_argument("--title", default=os.environ.get("CARREL_TITLE", "Library"))
+    a = ap.parse_args()
+    build(a.out, a.title)
+    if a.cmd == "serve":
+        import http.server, functools
+        h = functools.partial(http.server.SimpleHTTPRequestHandler, directory=a.out)
+        print(f"serving http://localhost:{a.port}  (Ctrl-C to stop)")
+        http.server.ThreadingHTTPServer(("127.0.0.1", a.port), h).serve_forever()
+
+if __name__ == "__main__": main()
