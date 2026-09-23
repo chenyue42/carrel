@@ -1,7 +1,7 @@
 "use strict";
 (() => {
   const $ = (s) => document.querySelector(s);
-  const main = $("#main"), nav = $("#nav");
+  const main = $("#main"), nav = $("#nav"), toc = $("#toc");
   let M = null;            // manifest
   let byId = new Map();    // id -> item
   let searchIndex = null;  // [{id, text}]
@@ -23,14 +23,101 @@
     return t;
   }
 
+  // Math: $$...$$ (display) and $...$ (inline) are lifted out before marked runs, so that
+  // underscores and backslashes inside formulas survive, then rendered with KaTeX.
+  function liftMath(text) {
+    const slots = [];
+    const put = (tex, display) => { slots.push({ tex, display }); return `\uE000MATH${slots.length - 1}\uE000`; };
+    text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, t) => put(t, true));
+    text = text.replace(/(^|[^\\$\w])\$(?!\s)((?:\\.|[^$\n])+?)(?<!\s)\$(?![\w$])/gm, (_, pre, t) => pre + put(t, false));
+    return { text, slots };
+  }
   function renderMd(text) {
-    const html = DOMPurify.sanitize(marked.parse(text, { gfm: true }));
+    const { text: lifted, slots } = liftMath(text);
+    let html = DOMPurify.sanitize(marked.parse(lifted, { gfm: true }));
+    if (slots.length) {
+      html = html.replace(/\uE000MATH(\d+)\uE000/g, (_, i) => {
+        const { tex, display } = slots[+i];
+        try {
+          return window.katex ? katex.renderToString(tex, { displayMode: display, throwOnError: false, strict: "ignore" })
+                              : `<code>${esc(tex)}</code>`;
+        } catch (e) { return `<code>${esc(tex)}</code>`; }
+      });
+    }
     const box = document.createElement("div");
     box.className = "md";
     box.innerHTML = html;
     linkIds(box);
+    requestAnimationFrame(() => fitTables(box));
     return box;
   }
+
+  // Tables wider than the reading column get .wide and break out (centered) up to the main column.
+  function fitTables(root) {
+    for (const t of (root || main).querySelectorAll("table")) {
+      t.classList.remove("wide");
+      if (t.scrollWidth > t.clientWidth + 1) t.classList.add("wide");
+    }
+  }
+  let fitTimer = 0;
+  addEventListener("resize", () => { clearTimeout(fitTimer); fitTimer = setTimeout(() => fitTables(), 120); });
+
+  // ---------- sections panel ("On this page") ----------
+  // Built from the h2/h3 headings of the rendered note (h1 too when a note has no h2).
+  // Shown only when there are at least two; the current section is highlighted while scrolling.
+  let tocHeads = [];
+  function clearToc() {
+    tocHeads = [];
+    toc.replaceChildren();
+    document.body.classList.remove("has-toc", "toc-open");
+  }
+  function buildToc(box) {
+    if (!box.isConnected) return;   // the reader navigated away while the note was loading
+    clearToc();
+    let heads = [...box.querySelectorAll("h2, h3")];
+    if (heads.length < 2) heads = [...box.querySelectorAll("h1, h2, h3")];
+    if (heads.length < 2) return;
+    const title = document.createElement("div");
+    title.className = "toc-title";
+    title.textContent = "On this page";
+    const list = document.createElement("ol");
+    const top = Math.min(...heads.map((h) => +h.tagName[1]));
+    heads.forEach((h, i) => {
+      const a = document.createElement("a");
+      a.href = "#";   // click handler scrolls; the hash router is never touched
+      const label = h.cloneNode(true);
+      label.querySelectorAll(".katex-mathml").forEach((n) => n.remove());
+      label.querySelectorAll("a").forEach((n) => n.replaceWith(n.textContent));
+      a.innerHTML = label.innerHTML;
+      a.addEventListener("click", (e) => {
+        e.preventDefault();
+        h.scrollIntoView({ behavior: "smooth", block: "start" });
+        document.body.classList.remove("toc-open");
+      });
+      const li = document.createElement("li");
+      li.className = "lvl" + (+h.tagName[1] - top);
+      li.append(a);
+      list.append(li);
+      tocHeads.push({ h, a });
+    });
+    toc.append(title, list);
+    document.body.classList.add("has-toc");
+    spy();
+  }
+  function spy() {
+    if (!tocHeads.length) return;
+    let cur = tocHeads[0];
+    for (const t of tocHeads) { if (t.h.getBoundingClientRect().top < 100) cur = t; else break; }
+    for (const t of tocHeads) t.a.classList.toggle("active", t === cur);
+    const r = cur.a.getBoundingClientRect(), box = toc.getBoundingClientRect();
+    if (r.top < box.top || r.bottom > box.bottom) cur.a.scrollIntoView({ block: "nearest" });
+  }
+  let spyQueued = false;
+  addEventListener("scroll", () => {
+    if (spyQueued) return;
+    spyQueued = true;
+    requestAnimationFrame(() => { spyQueued = false; spy(); });
+  }, { passive: true });
 
   // turn 4-digit item ids in prose into links
   function linkIds(root) {
@@ -78,7 +165,7 @@
     const tags = it.tags.slice(0, 6).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
     return `<article class="card">
       <div class="meta"><span class="id">${esc(it.id)}</span><span>${esc(it.date)}</span>${showArea ? `<a href="#/area/${enc(it.area)}">${esc(it.area)}</a>` : ""}</div>
-      <h3><a href="#/item/${esc(it.id)}">${esc(it.title)}</a></h3>
+      <h3><a href="#/item/${esc(it.id)}">${esc(it.title)}</a>${it.status === "superseded" ? ` <span class="tag">superseded by ${esc(it.superseded_by)}</span>` : ""}</h3>
       <p>${esc(it.digest)}</p>
       ${tags ? `<div class="tags">${tags}</div>` : ""}
     </article>`;
@@ -123,7 +210,7 @@
   // ---------- views ----------
   function viewHome() {
     const top = M.areas.filter((a) => !a.path.includes("/"));
-    const recent = [...M.items].sort((a, b) => b.id.localeCompare(a.id)).slice(0, 8);
+    const recent = M.items.filter((i) => i.status !== "superseded").sort((a, b) => b.id.localeCompare(a.id)).slice(0, 8);
     main.innerHTML = `
       <h1>Library</h1>
       <p class="about">Everything the agent knows, as files. Each item has a one-sentence digest, a one-page summary, and the untouched original.</p>
@@ -141,13 +228,16 @@
     const a = areaOf(path);
     if (!a) return viewMissing(`No area "${path}".`);
     const subs = M.areas.filter((x) => x.parent === path);
-    const its = M.items.filter((i) => i.area === path).sort((x, y) => x.id.localeCompare(y.id));
+    const all = M.items.filter((i) => i.area === path).sort((x, y) => x.id.localeCompare(y.id));
+    const its = all.filter((i) => i.status !== "superseded"), old = all.filter((i) => i.status === "superseded");
     main.innerHTML = `${crumbs(path.split("/").slice(0, -1).join("/"), null)}
       <h1>${esc(path)}</h1>
       <p class="about">${esc(a.about)}</p>
       ${subs.length ? `<h2>Sub-areas</h2><div class="cards">${subs.map(areaCard).join("")}</div>` : ""}
       ${its.length ? `<h2>Items (${its.length})</h2><div class="cards">${its.map((i) => itemCard(i, false)).join("")}</div>` : ""}
-      ${!subs.length && !its.length ? `<p class="muted">This area is empty.</p>` : ""}`;
+      ${old.length ? `<details class="superseded"><summary>Superseded (${old.length}), kept for the record</summary><ul class="files">${old.map((i) =>
+        `<li><span><span class="id">${esc(i.id)}</span> <a href="#/item/${esc(i.id)}">${esc(i.title)}</a></span><span class="muted">→ <a href="#/item/${esc(i.superseded_by)}">${esc(i.superseded_by)}</a></span></li>`).join("")}</ul></details>` : ""}
+      ${!subs.length && !all.length ? `<p class="muted">This area is empty.</p>` : ""}`;
     setActive(path);
   }
 
@@ -184,7 +274,9 @@
       if (/\.(md|markdown)$/i.test(f.name)) {
         let t = await fetchText(url);
         if (tab === "summary") t = stripFm(t);
-        body.replaceChildren(renderMd(t));
+        const box = renderMd(t);
+        body.replaceChildren(box);
+        buildToc(box);
       } else if (/\.(txt|json|csv|py|js|log)$/i.test(f.name)) {
         const pre = document.createElement("pre");
         pre.textContent = await fetchText(url);
@@ -204,7 +296,7 @@
     if (!d) return viewMissing(`No document "${path}".`);
     main.innerHTML = `${crumbs("", d.title)}<div id="body"><p class="muted">Loading…</p></div>`;
     setActive("doc:" + path);
-    try { $("#body").replaceChildren(renderMd(await fetchText(enc(path)))); }
+    try { const box = renderMd(await fetchText(enc(path))); $("#body").replaceChildren(box); buildToc(box); }
     catch (e) { $("#body").innerHTML = `<p class="muted">Could not load: ${esc(e.message)}</p>`; }
   }
 
@@ -243,6 +335,7 @@
   // ---------- routing ----------
   function route() {
     document.body.classList.remove("nav-open");
+    clearToc();
     const h = decodeURIComponent(location.hash.replace(/^#\/?/, ""));
     const [kind, ...rest] = h.split("/");
     window.scrollTo(0, 0);
@@ -270,7 +363,22 @@
 
   async function init() {
     initTheme();
-    $("#menu").addEventListener("click", () => document.body.classList.toggle("nav-open"));
+    // Sidebar: on desktop the button hides/shows it (remembered); on narrow screens it opens an overlay.
+    try { if (localStorage.getItem("nav") === "hidden") document.body.classList.add("nav-hidden"); } catch {}
+    $("#menu").addEventListener("click", () => {
+      if (matchMedia("(max-width: 800px)").matches) { document.body.classList.toggle("nav-open"); return; }
+      const hidden = document.body.classList.toggle("nav-hidden");
+      try { localStorage.setItem("nav", hidden ? "hidden" : "shown"); } catch {}
+      fitTables();
+    });
+    // Sections panel: on wide screens the button hides/shows it (remembered); on narrower ones it opens a drawer.
+    try { if (localStorage.getItem("toc") === "hidden") document.body.classList.add("toc-hidden"); } catch {}
+    $("#toc-btn").addEventListener("click", () => {
+      if (matchMedia("(max-width: 1200px)").matches) { document.body.classList.toggle("toc-open"); return; }
+      const hidden = document.body.classList.toggle("toc-hidden");
+      try { localStorage.setItem("toc", hidden ? "hidden" : "shown"); } catch {}
+      fitTables();
+    });
     $("#search-form").addEventListener("submit", (e) => {
       e.preventDefault();
       location.hash = `#/search/${encodeURIComponent($("#q").value.trim())}`;
@@ -281,8 +389,8 @@
       main.innerHTML = `<p class="muted">Could not load the library manifest: ${esc(e.message)}</p>`;
       return;
     }
-    byId = new Map(M.items.map((i) => [i.id, i]));
     if (M.title) { $("#brand").textContent = M.title; document.title = M.title; }
+    byId = new Map(M.items.map((i) => [i.id, i]));
     buildNav();
     addEventListener("hashchange", route);
     route();

@@ -14,7 +14,7 @@ capable assistant that remembers; behind it is a folder anyone can open.
 - **Procedural memory**: a playbook of id-tagged lessons edited by delta; a benchmark that checks recall still works.
 - **Nothing deleted**: replaced items are dated invalid and kept; an append-only log records every change.
 - **Agent-agnostic**: rules in `AGENTS.md`, one stdlib Python tool, optional adapters for Claude Code and others.
-- **A website**: the whole library browsable, optionally behind a login on Cloudflare Pages.
+- **A website**: the whole library browsable, with LaTeX formulas, an "On this page" sections panel and warm light and dark themes, optionally behind a login on Cloudflare Pages.
 
 ## Quick start
 
