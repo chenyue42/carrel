@@ -30,8 +30,10 @@ things up before answering, and writes down what it learned. Drop files into
 `inbox/` and they are sorted on the next turn. Preview the library as a
 website with `bin/km-site serve`.
 
-See `docs/adapters.md` for host-specific wiring, `docs/framework.md` for the
-full design, and `docs/publishing.md` to host the site privately.
+Start with `docs/philosophy.md` for why carrel is built this way and how it
+differs from other agent-memory designs. See `docs/adapters.md` for
+host-specific wiring, `docs/framework.md` for the full design, and
+`docs/publishing.md` to host the site privately.
 
 ## Layout
 
