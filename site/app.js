@@ -29,21 +29,29 @@
     const slots = [];
     const put = (tex, display) => { slots.push({ tex, display }); return `\uE000MATH${slots.length - 1}\uE000`; };
     text = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, t) => put(t, true));
+    // a span holding a TeX command (\times, \mu, \to) is math even when glued to a word: 2$\times$, 0.4 $\mu$s
+    text = text.replace(/(?<!\\)\$(?!\s)((?:\\.|[^$\n])*?\\[A-Za-z]+(?:\\.|[^$\n])*?)(?<!\s)\$/g, (_, t) => put(t, false));
     text = text.replace(/(^|[^\\$\w])\$(?!\s)((?:\\.|[^$\n])+?)(?<!\s)\$(?![\w$])/gm, (_, pre, t) => pre + put(t, false));
     return { text, slots };
+  }
+  function putMath(html, slots) {
+    return html.replace(/\uE000MATH(\d+)\uE000/g, (_, i) => {
+      const { tex, display } = slots[+i];
+      try {
+        return window.katex ? katex.renderToString(tex, { displayMode: display, throwOnError: false, strict: "ignore" })
+                            : `<code>${esc(tex)}</code>`;
+      } catch (e) { return `<code>${esc(tex)}</code>`; }
+    });
+  }
+  // one line of plain text (a digest or title) with its $...$ spans typeset, everything else escaped
+  function mathText(s) {
+    const { text, slots } = liftMath(String(s ?? ""));
+    return slots.length ? putMath(esc(text), slots) : esc(text);
   }
   function renderMd(text) {
     const { text: lifted, slots } = liftMath(text);
     let html = DOMPurify.sanitize(marked.parse(lifted, { gfm: true }));
-    if (slots.length) {
-      html = html.replace(/\uE000MATH(\d+)\uE000/g, (_, i) => {
-        const { tex, display } = slots[+i];
-        try {
-          return window.katex ? katex.renderToString(tex, { displayMode: display, throwOnError: false, strict: "ignore" })
-                              : `<code>${esc(tex)}</code>`;
-        } catch (e) { return `<code>${esc(tex)}</code>`; }
-      });
-    }
+    if (slots.length) html = putMath(html, slots);
     const box = document.createElement("div");
     box.className = "md";
     box.innerHTML = html;
@@ -165,8 +173,8 @@
     const tags = it.tags.slice(0, 6).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
     return `<article class="card">
       <div class="meta"><span class="id">${esc(it.id)}</span><span>${esc(it.date)}</span>${showArea ? `<a href="#/area/${enc(it.area)}">${esc(it.area)}</a>` : ""}</div>
-      <h3><a href="#/item/${esc(it.id)}">${esc(it.title)}</a>${it.status === "superseded" ? ` <span class="tag">superseded by ${esc(it.superseded_by)}</span>` : ""}</h3>
-      <p>${esc(it.digest)}</p>
+      <h3><a href="#/item/${esc(it.id)}">${mathText(it.title)}</a>${it.status === "superseded" ? ` <span class="tag">superseded by ${esc(it.superseded_by)}</span>` : ""}</h3>
+      <p>${mathText(it.digest)}</p>
       ${tags ? `<div class="tags">${tags}</div>` : ""}
     </article>`;
   }
@@ -250,13 +258,13 @@
     const tabs = [["summary", "Summary"], ["original", "Original"], ["files", `Files (${it.files.length})`]]
       .map(([k, label]) => `<a href="${base}${k === "summary" ? "" : "/" + k}" class="${k === tab ? "active" : ""}">${label}</a>`).join("");
     main.innerHTML = `${crumbs(it.area, id)}
-      <h1>${esc(it.title)}</h1>
+      <h1>${mathText(it.title)}</h1>
       <div class="card" style="padding:10px 14px"><div class="meta">
         <span class="id">${esc(it.id)}</span><span>${esc(it.date)}</span>
         ${it.source ? `<span>source: ${/^https?:/.test(it.source) ? `<a href="${esc(it.source)}" target="_blank" rel="noopener">${esc(it.source)}</a>` : esc(it.source)}</span>` : ""}
       </div><div class="tags">${it.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div></div>
       ${it.status === "superseded" ? `<div class="digest" style="border-color:#c0392b">Superseded by <a href="#/item/${esc(it.superseded_by)}">${esc(it.superseded_by)}</a>. Kept for the record.</div>` : ""}
-      <div class="digest">${esc(it.digest)}</div>
+      <div class="digest">${mathText(it.digest)}</div>
       ${linksBlock(it)}
       <nav class="tabs">${tabs}</nav>
       <div id="body"><p class="muted">Loading…</p></div>`;
