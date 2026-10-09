@@ -68,7 +68,12 @@ the conversation — a paper, a URL, a pasted text, a result you computed, a
 decision the user made about this system — file it *at that moment* with all
 three layers (original, summary, digest). Do not wait for a "flush". If it
 was only worth a sentence, it was not worth filing; if it was worth reading,
-it is worth a summary.
+it is worth a summary. A published paper that a note relies on for a claim
+gets its own item, with the paper itself kept as the original, even when the
+note is a living draft. A claim read only from an abstract is tagged as such
+until the paper is filed. When a site blocks scripted downloads, take another
+copy of the paper or ask the user to download it into `inbox/`; never route
+around the block through a web archive.
 
 **Recall before you answer.** If a question or task could touch anything in
 the library, start from the root `DIGEST.md` (areas), open the relevant
