@@ -198,18 +198,53 @@
 
   function setActive(path) {
     nav.querySelectorAll("a").forEach((a) => a.classList.toggle("active", a.dataset.path === path));
+    // unfold the ancestors of the active area for this visit only; the remembered folds stay as they were
+    const parts = path ? path.split("/") : [];
+    for (let k = 1; k < parts.length; k++) setFold(parts.slice(0, k).join("/"), true, false);
   }
 
   // ---------- nav ----------
-  function buildNav() {
-    const top = M.areas.filter((a) => !a.path.includes("/"));
-    let h = `<h4>Areas</h4>`;
-    for (const a of top) {
-      h += `<a href="#/area/${enc(a.path)}" data-path="${esc(a.path)}"><span>${esc(a.path)}</span><span class="count">${a.count}</span></a>`;
-      for (const s of M.areas.filter((x) => x.path.startsWith(a.path + "/"))) {
-        h += `<a class="sub" href="#/area/${enc(s.path)}" data-path="${esc(s.path)}"><span>${esc(s.path.slice(a.path.length + 1))}</span><span class="count">${s.count}</span></a>`;
-      }
+  // The area tree folds. Siblings are ordered by the filing date of their newest item. An area named misc
+  // or archive holds material kept off the working shelves, so it sinks to the bottom and starts folded.
+  // Every fold the reader sets is remembered in this browser.
+  const QUIET = ["misc", "archive"];
+  const quiet = (p) => QUIET.includes(p.split("/").pop());
+  const ordered = (list) => list.slice().sort((x, y) =>
+    (quiet(x.path) - quiet(y.path)) || (y.last || "").localeCompare(x.last || "") || x.path.localeCompare(y.path));
+  let folds = {};
+  try { folds = JSON.parse(localStorage.getItem("folds") || "{}"); } catch {}
+  const openByDefault = (p) => !p.includes("/") && !quiet(p);
+  const isOpen = (p) => (p in folds ? folds[p] : openByDefault(p));
+
+  function navTree(parent) {
+    let h = "";
+    for (const a of ordered(M.areas.filter((x) => x.parent === parent))) {
+      const kids = M.areas.some((x) => x.parent === a.path), open = kids && isOpen(a.path);
+      h += `<div class="node${open ? " open" : ""}" data-node="${esc(a.path)}">`
+        + (kids ? `<button class="fold" aria-expanded="${open}" aria-label="Fold ${esc(a.path)}"></button>` : `<span class="fold"></span>`)
+        + `<a href="#/area/${enc(a.path)}" data-path="${esc(a.path)}"><span>${esc(a.path.split("/").pop())}</span><span class="count">${a.count}</span></a></div>`;
+      if (kids) h += `<div class="kids"${open ? "" : " hidden"}>${navTree(a.path)}</div>`;
     }
+    return h;
+  }
+
+  function setFold(path, open, remember) {
+    const node = [...nav.querySelectorAll(".node")].find((n) => n.dataset.node === path);
+    const kids = node && node.nextElementSibling;
+    if (!kids || !kids.classList.contains("kids")) return;
+    kids.hidden = !open;
+    node.classList.toggle("open", open);
+    node.querySelector("button.fold").setAttribute("aria-expanded", String(open));
+    if (remember) { folds[path] = open; try { localStorage.setItem("folds", JSON.stringify(folds)); } catch {} }
+  }
+
+  function buildNav() {
+    // filing dates, because a bulk edit stamps every item's modified date at once
+    const recent = M.items.filter((i) => i.status !== "superseded")
+      .sort((x, y) => (y.date || "").localeCompare(x.date || "") || y.id.localeCompare(x.id)).slice(0, 6);
+    let h = `<h4>Recent</h4>`;
+    for (const it of recent) h += `<a class="recent" href="#/item/${esc(it.id)}" title="${esc(it.title)}"><span class="id">${esc(it.id)}</span><span class="t">${mathText(it.title)}</span></a>`;
+    h += `<h4>Areas</h4>` + navTree("");
     h += `<h4>System</h4>`;
     for (const d of M.docs) h += `<a href="#/doc/${enc(d.path)}" data-path="doc:${esc(d.path)}"><span>${esc(d.title)}</span></a>`;
     nav.innerHTML = h;
@@ -217,7 +252,7 @@
 
   // ---------- views ----------
   function viewHome() {
-    const top = M.areas.filter((a) => !a.path.includes("/"));
+    const top = ordered(M.areas.filter((a) => !a.path.includes("/")));
     const recent = M.items.filter((i) => i.status !== "superseded").sort((a, b) => b.id.localeCompare(a.id)).slice(0, 8);
     main.innerHTML = `
       <h1>Library</h1>
@@ -235,7 +270,7 @@
   function viewArea(path) {
     const a = areaOf(path);
     if (!a) return viewMissing(`No area "${path}".`);
-    const subs = M.areas.filter((x) => x.parent === path);
+    const subs = ordered(M.areas.filter((x) => x.parent === path));
     const all = M.items.filter((i) => i.area === path).sort((x, y) => x.id.localeCompare(y.id));
     const its = all.filter((i) => i.status !== "superseded"), old = all.filter((i) => i.status === "superseded");
     main.innerHTML = `${crumbs(path.split("/").slice(0, -1).join("/"), null)}
@@ -387,6 +422,10 @@
       const hidden = document.body.classList.toggle("toc-hidden");
       try { localStorage.setItem("toc", hidden ? "hidden" : "shown"); } catch {}
       fitTables();
+    });
+    nav.addEventListener("click", (e) => {
+      const b = e.target.closest("button.fold");
+      if (b) setFold(b.parentElement.dataset.node, b.getAttribute("aria-expanded") !== "true", true);
     });
     $("#search-form").addEventListener("submit", (e) => {
       e.preventDefault();

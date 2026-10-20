@@ -43,7 +43,16 @@ a:hover { text-decoration: underline; }
 .nav a:hover { background: var(--accent-soft); text-decoration: none; }
 .nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .nav .count { color: var(--muted); font-variant-numeric: tabular-nums; }
-.nav .sub { padding-left: 22px; }
+.nav .node { display: flex; align-items: center; }
+.nav .node a { flex: 1; min-width: 0; }
+.nav .kids { padding-left: 14px; }
+.nav .kids[hidden] { display: none; }
+.nav .fold { flex: none; width: 18px; height: 26px; padding: 0; border: 0; background: none; color: var(--muted); cursor: pointer; }
+button.fold::before { content: "\25B8"; display: inline-block; transition: transform .12s; }
+.node.open > button.fold::before { transform: rotate(90deg); }
+.nav a.recent { justify-content: flex-start; padding-left: 26px; font-size: 13px; }
+.nav a.recent .id { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+.nav a.recent .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .main { padding: 28px 40px 80px; max-width: 1700px; width: 100%; margin: 0 auto; container-type: inline-size; }
 /* reading column: every top-level block is centered and capped at --measure */
 .main > * { max-width: var(--measure); margin-left: auto; margin-right: auto; }

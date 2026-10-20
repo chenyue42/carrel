@@ -198,11 +198,15 @@ def direct_children(area):
     its = sorted((read_fm(os.path.join(d, x, "summary.md"))[0] | {"_dir": os.path.join(d, x), "_area": area or "."} for x in os.listdir(d) if is_item(os.path.join(d, x))), key=lambda i: int(i.get("id", 0)))
     return subs, its
 
-def area_block(area, all_items):
+def area_block(area, all_items, with_subs=False):
     its = [i for i in all_items if i["_area"] == area or i["_area"].startswith(area + "/")]
     last = max((i.get("date", "") for i in its), default="-")
     recent = sorted(its, key=lambda i: int(i.get("id", 0)))[-RECENT:]
     lines = [f"### {area}  ({len(its)} items, last {last})", about(area) or "_(no ABOUT.md yet)_"]
+    subs = direct_children(area)[0] if with_subs else []
+    if subs:  # the root names each area's sub-areas, so a library with few top-level areas still shows its map
+        n = lambda s: sum(1 for i in all_items if i["_area"] == f"{area}/{s}" or i["_area"].startswith(f"{area}/{s}/"))
+        lines.append("sub-areas: " + ", ".join(f"{s} ({n(s)})" for s in subs))
     if recent: lines.append("recent: " + "; ".join(f"{i['id']} {i.get('title')}" for i in reversed(recent)))
     lines.append(f"→ `knowledge/{area}/DIGEST.md`")
     return "\n".join(lines) + "\n"
@@ -227,7 +231,7 @@ def rebuild():
     root = ["# DIGEST — the library at a glance", "",
             f"{len(all_items)} items in {len(areas())} areas. This page lists areas only; each area's `DIGEST.md` lists its items one line each;",
             "each item has `summary.md` (a page) and `original.*` (full text). Recall: this page → area digest → summary → original.", ""]
-    for s in top_subs: root.append(area_block(s, all_items))
+    for s in top_subs: root.append(area_block(s, all_items, with_subs=True))
     if top_items:
         root.append("### (unfiled top-level items — move these into an area)"); root += [item_line(i) for i in top_items]
     text = "\n".join(root) + "\n"
@@ -388,9 +392,15 @@ def cmd_playbook(a): _bullets(a, PLAYBOOK, "P", PLAYBOOK_BUDGET, "playbook")
 def cmd_style(a): _bullets(a, STYLE, "S", STYLE_BUDGET, "style")
 def cmd_rules(a): _bullets(a, LOCAL, "L", LOCAL_BUDGET, "rules")
 
+def budget_of(text, default):
+    """a rule file may name its own budget in its header, as in "The budget is about 3000 tokens." """
+    m = re.search(r"[Bb]udget (?:is )?about (\d+) tokens", text.split("\n## ", 1)[0])
+    return int(m.group(1)) if m else default
+
 def _bullets(a, path, pre, budget, name):
     """id-tagged bullets, edited by delta: add | edit ID TEXT | retire ID | show (LOCAL.md rules, STYLE.md writing rules, PLAYBOOK.md lessons)"""
     text = open(path, encoding="utf-8").read() if os.path.exists(path) else f"# {name.upper()}\n"
+    budget = budget_of(text, budget)
     ids = re.findall(rf"^- ({pre}\d{{3}}) ", text, re.M)
     if a.op == "show" or not a.op: print(text, end=""); return
     if a.op == "add":
@@ -471,6 +481,10 @@ def cmd_links(a):
     print(f"  links to ({len(out[i['id']])}):"); [print(f"    {t}  {byid[t].get('title')}") for t in out[i["id"]]]
     print(f"  linked from ({len(inn[i['id']])}):"); [print(f"    {t}  {byid[t].get('title')}") for t in inn[i["id"]]]
 
+def endpoint(i):
+    """reports and design documents may stand alone: they sit in a reports or design area, or carry the tag report"""
+    return os.path.basename(i["_area"]) in ("reports", "design") or "report" in [t.strip() for t in i.get("tags", "").split(",")]
+
 def cmd_lint(a):
     """health check: TODOs, missing ABOUT, broken/absent links, orphans, duplicates, long summaries, edited sources, budgets"""
     all_items = items(); byid = {i["id"]: i for i in all_items}; out, inn = link_graph(all_items)
@@ -488,8 +502,8 @@ def cmd_lint(a):
         if not published(i):
             bad = [m for m in ID_RE.findall(original_text(i)) if m not in byid and "0000" < m <= top]
             if bad: warns.append(f"{i['id']} original mentions ids that do not exist: {', '.join(sorted(set(bad)))}")
-        if not out[i["id"]] and i["_area"] not in ("reports", "design"): warns.append(f"{i['id']} links to no other item (add a Related items section)")
-        if not inn[i["id"]] and i["_area"] not in ("reports", "design"): warns.append(f"{i['id']} orphan: no other item links to it")
+        if not out[i["id"]] and not endpoint(i): warns.append(f"{i['id']} links to no other item (add a Related items section)")
+        if not inn[i["id"]] and not endpoint(i): warns.append(f"{i['id']} orphan: no other item links to it")
     if long: warns.append(f"{len(long)} summaries are longer than {SUMMARY_WORDS} words (a summary is an index; move detail to the original): {', '.join(long[:20])}" + (" ..." if len(long) > 20 else ""))
     for p in edited_sources(all_items): errs.append(f"{p} is a source's original and was edited; restore it with git and put corrections in the summary")
     seen = {}

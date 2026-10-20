@@ -65,13 +65,13 @@ The shelves show only the current state. Git keeps every earlier version and the
 
 **Recall before you answer.** When a question could touch the library, read the root digest and then the relevant area digest. `bin/km find` searches all of them. Open the summaries that match. When a summary does not settle the question, `bin/km grep WORDS --id N` finds the passage in the original. Cite item ids. Never retell a filed paper from memory when its summary is one command away.
 
-**Keep the shelves in order.** You own the area tree. A new area gets an ABOUT paragraph (`bin/km area NAME --about "..."`). When an area holds more than about 60 items, or two kinds of material are mixing, split it into sub-areas and move the items with `km mv`.
+**Keep the shelves in order.** You own the area tree. A new area gets an ABOUT paragraph (`bin/km area NAME --about "..."`). When an area holds more than about 60 items, or two kinds of material are mixing, split it into sub-areas and move the items with `km mv`. Small or occasional material goes in an area named `misc`. The website lists `misc` and `archive` last and folded.
 
 **Write for the reader.** Anything written for a person follows `STYLE.md`. A summary is an index to its original, so keep it near one page and leave the detail in the original. Run `bin/km-stylecheck` before you file such writing, and fix every error.
 
 **Report.** When a substantive task ends, file the result in `knowledge/reports/`, so the front desk can hand it over later. For a long report, fix an outline whose sections name the items they draw on, and write one section at a time. A plan is not a product. Once it has been carried out, its conclusions live in the documents it changed, and you remove it.
 
-**Learn from finished work.** After a substantive task, add a playbook bullet if the task taught something reusable. Edit a bullet that has sharpened, and retire one that stopped being true. Keep `PLAYBOOK.md` under about 1000 tokens.
+**Learn from finished work.** After a substantive task, add a playbook bullet if the task taught something reusable. Edit a bullet that has sharpened, and retire one that stopped being true. Keep `PLAYBOOK.md` within the budget its header names, which is about 1000 tokens unless the library sets another.
 
 **Record design changes.** A change to how this library works gets a dated entry in the design record, with the user's own words. Never file a design change as a new item.
 
