@@ -48,7 +48,7 @@ def build(out, site_title="Library"):
                       "area": it["_area"], "dir": rel, "files": files,
                       "modified": it.get("modified", ""), "status": it.get("status", ""), "superseded_by": it.get("superseded_by", ""),
                       "links_out": links_out.get(it["id"], []), "links_in": links_in.get(it["id"], [])})
-        search.append({"id": it.get("id", ""), "text": re.sub(r"\s+", " ", body).lower()})
+        search.append({"id": it.get("id", ""), "text": re.sub(r"\s+", " ", body + " " + km.study_text(it)).lower()})
 
     # areas
     areas = []
@@ -84,8 +84,8 @@ def build(out, site_title="Library"):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("build"); b.add_argument("--out", default=os.path.join(ROOT, "_site")); b.add_argument("--title", default=os.environ.get("CARREL_TITLE", "Library"), help="site name shown in the header")
-    s = sub.add_parser("serve"); s.add_argument("--out", default=os.path.join(ROOT, "_site")); s.add_argument("--port", type=int, default=8000); s.add_argument("--title", default=os.environ.get("CARREL_TITLE", "Library"))
+    b = sub.add_parser("build"); b.add_argument("--out", default=os.path.join(ROOT, "_site")); b.add_argument("--title", default=os.environ.get("CARREL_TITLE", f"{os.path.basename(ROOT)} library"), help="site name shown in the header")
+    s = sub.add_parser("serve"); s.add_argument("--out", default=os.path.join(ROOT, "_site")); s.add_argument("--port", type=int, default=8000); s.add_argument("--title", default=os.environ.get("CARREL_TITLE", f"{os.path.basename(ROOT)} library"))
     a = ap.parse_args()
     build(a.out, a.title)
     if a.cmd == "serve":

@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""km-stylecheck — flag STYLE.md violations a regex can find, in writing meant for a reader.
+
+Usage
+  km-stylecheck FILE_OR_ID... [--all] [--quiet]
+
+An argument that is a four-digit item id checks that item's original.md and summary.md.
+--all checks every report, draft, note and design document (our own writing).
+Exit status is 1 when any error is found; "check" lines are prompts to reread, not errors.
+
+What it checks (the starter STYLE.md states each rule in words):
+  words       overused model words, em dashes in prose
+  label       headings and bold run-in labels with a colon, comma, dash, parenthesis or question mark,
+        or longer than about six words
+  participle  participial tails (", making X", ", highlighting Y")
+  contrast    denial as emphasis ("not just X, but Y", "It is not X. It is Y.", "not only"); plain
+        contrast ("not X, but Y", ", not the ...") is a check, allowed between two named things
+  signpost    signposts and closing summaries ("it is worth noting", "in short", "two facts matter")
+  verdict     (check) short verdict sentences with a pronoun subject ("That is a log format.")
+  bold        (check) bold used mid-sentence, which is allowed only at a definition or a list label
+  prose       (check) a colon or semicolon inside running prose, a sentence with three or more commas,
+        a sentence over 35 words; and one line per file with sentence length (mean and spread),
+        commas per sentence and colons and semicolons per 100 sentences
+
+Masked before checking: frontmatter, fenced code, inline code, LaTeX math, blockquotes,
+text inside double quotes, and the Related items section (whose "id — title" lines are a convention).
+The patterns cannot judge flow, links between clauses or how much detail a text needs, so reread for those.
+"""
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+BANNED = [
+    "delve", "delves", "delving", "intricate", "intricacies", "underscore", "underscores",
+    "underscoring", "pivotal", "crucial", "crucially", "notably", "showcase", "showcases",
+    "showcasing", "landscape", "tapestry", "nuanced", "realm", "meticulous", "meticulously",
+    "seamless", "seamlessly", "leverage", "leverages", "leveraging", "hoisted", "hoisting",
+    "clearly", "obviously", "in disguise", "it is easy to see", "boasts", "embark", "testament",
+    "elevate", "unlock", "unlocks", "game-changer", "paradigm shift", "holistic", "synergy",
+]
+
+PARTICIPLES = [
+    "making", "highlighting", "ensuring", "showing", "allowing", "enabling", "leading",
+    "resulting", "giving", "providing", "creating", "reflecting", "underscoring", "emphasizing",
+    "emphasising", "demonstrating", "indicating", "suggesting", "revealing", "leaving", "meaning",
+    "turning", "adding", "bringing", "keeping", "letting", "paving", "offering", "fostering",
+    "positioning", "rendering", "yielding", "requiring", "costing", "saving", "reducing",
+    "raising", "cutting", "removing", "illustrating", "signaling", "signalling", "marking",
+    "capturing", "reinforcing", "setting",
+]
+
+SIGNPOSTS = [
+    r"it is worth noting", r"worth noting", r"it should be noted", r"in short\b", r"in summary",
+    r"to summari[sz]e", r"in conclusion", r"the key (point|idea|insight|takeaway)",
+    r"\b(two|three|four|five) (facts|things|points|lessons|ideas) (matter|stand out)",
+    r"the pattern (is|across)", r"the bottom line", r"at its core", r"put simply",
+    r"here is the (point|thing|catch)", r"the upshot", r"simply put", r"make no mistake",
+    r"\bthis matters\b", r"\bwhy (?:\w+ ){1,4}matters\b", r"\bhere's why\b",
+]
+
+RE_BANNED = re.compile(r"\b(" + "|".join(re.escape(w) for w in BANNED) + r")\b", re.I)
+RE_PART = re.compile(r",\s+(?:thus\s+|thereby\s+)?(" + "|".join(PARTICIPLES) + r")\b")
+RE_SIGN = re.compile("|".join(SIGNPOSTS), re.I)
+RE_DENY = [
+    # (regex, name, severity): emphasis figures are errors; plain contrast is allowed when it
+    # compares two named things, so those patterns are only prompts to reread .
+    (re.compile(r"\bnot\s+(?:just|only|merely)\b[^.;:?!]{1,80}?\bbut\b", re.I), "not just X, but Y", "error"),
+    (re.compile(r"\b(?:is|are|was|were)\s+not\b[^.?!]{0,80}[.]\s+(?:It|This|That|They|These)\s+(?:is|are|was|were)\b"), "It is not X. It is Y.", "error"),
+    (re.compile(r"\bnot only\b", re.I), "not only", "error"),
+    (re.compile(r"\bnot\b[^.;:?!]{1,80}?,\s*but\b", re.I), "not X, but Y", "check"),
+    (re.compile(r",\s+not\s+(?:a|an|the|by|in|on|at|for|to|from|with|just|only|merely|because|as|its|their|our)\b"), ", not X", "check"),
+]
+RE_VERDICT = re.compile(r"(?:^|[.!?]\s+)((?:That|This|It)\s+(?:is|was)\s+[^.,;:!?]{1,45}\.)")
+RE_EMDASH = re.compile(r"—| -- | – ")
+RE_HEAD = re.compile(r"^(#{1,6})\s+(.*)$")
+RE_LABEL = re.compile(r"^(?:\d+\.\s+|[-*]\s+)?\*\*([^*]+)\*\*")
+RE_BOLD_MID = re.compile(r"(?<=\w[ ,;])\*\*[^*]+\*\*")
+
+
+def mask(line):
+    """Blank out spans that are not our prose: inline code, math, quoted text."""
+    line = re.sub(r"`[^`]*`", " C ", line)  # a token, so a sentence that starts with code still splits
+    line = re.sub(r"\$\$.*?\$\$", " M ", line)
+    line = re.sub(r"\$[^$]+\$", " M ", line)
+    line = re.sub(r"\"[^\"]{0,300}\"", " Q ", line)
+    line = re.sub(r"“[^”]{0,300}”", " Q ", line)
+    return line
+
+
+def label_problem(text):
+    t = mask(text).strip().rstrip(".")
+    t = re.sub(r"^\d{4}-\d{2}-\d{2}[:,]?\s*", "", t)  # a dated entry keeps its date as a key
+    if re.search(r"[,:;?()]|—| – ", t):
+        return "punctuation joins a second part"
+    words = [w for w in re.split(r"\s+", t) if w]
+    if len(words) > 6:
+        return f"{len(words)} words; keep labels to about two to five"
+    return None
+
+
+def check_file(path, out):
+    try:
+        lines = open(path, encoding="utf-8").read().split("\n")
+    except (OSError, UnicodeDecodeError):
+        return 0
+    errors = 0
+    paras, cur = [], []
+    in_front = lines and lines[0].strip() == "---"
+    in_fence = in_math = in_related = False
+    rel = os.path.relpath(path, ROOT)
+
+    def emit(n, rule, msg, excerpt, level="error"):
+        nonlocal errors
+        if level == "error":
+            errors += 1
+        excerpt = excerpt.strip()
+        if len(excerpt) > 110:
+            excerpt = excerpt[:107] + "..."
+        out.append(f"{rel}:{n}: {rule} {level}: {msg} | {excerpt}")
+
+    for i, raw in enumerate(lines, 1):
+        s = raw.rstrip()
+        if in_front:
+            if i > 1 and s.strip() == "---":
+                in_front = False
+            continue
+        if s.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if not s.strip() or s.lstrip().startswith(("#", "|", ">", "$$")) or re.match(r"^\s*([-*]|\d+\.)\s", s):
+            if cur: paras.append(cur); cur = []
+        if s.strip() == "$$" or (s.strip().startswith("$$") and s.strip().count("$$") == 1):
+            in_math = not in_math
+            continue
+        if in_math or s.lstrip().startswith(">"):
+            continue
+        h = RE_HEAD.match(s)
+        if h:
+            in_related = h.group(2).strip().lower().startswith("related items")
+            title = re.sub(r"^\d+(\.\d+)*\.?\s+", "", h.group(2))
+            p = label_problem(title)
+            if p:
+                emit(i, "label", "heading: " + p, s)
+            continue
+        if in_related:
+            continue
+        m = mask(s)
+        if not s.lstrip().startswith("|"):
+            cur.append((i, re.sub(r"^\s*([-*]|\d+\.)\s+", "", m)))
+        lab = RE_LABEL.match(s)
+        if lab:
+            p = label_problem(lab.group(1))
+            if p:
+                emit(i, "label", "bold label: " + p, s)
+        for w in RE_BANNED.finditer(m):
+            emit(i, "words", f"overused word '{w.group(1)}'", s)
+        if RE_EMDASH.search(re.sub(r"\|\s*—\s*(?=\|)", "| ", m)):  # a lone dash is an empty table cell
+            emit(i, "words", "em dash in prose", s)
+        for mm in RE_PART.finditer(m):
+            emit(i, "participle", f"participial tail ', {mm.group(1)}'", m[max(0, mm.start() - 40): mm.end() + 30])
+        for rx, name, sev in RE_DENY:
+            mm = rx.search(m)
+            if mm:
+                emit(i, "contrast", f"denial as emphasis ({name})" if sev == "error" else f"contrast ({name}); keep it only if it compares two named things",
+                     m[max(0, mm.start() - 30): mm.end() + 30], *([] if sev == "error" else ["check"]))
+        for mm in RE_SIGN.finditer(m):
+            emit(i, "signpost", f"signpost '{mm.group(0)}'", s)
+        for mm in RE_VERDICT.finditer(m):
+            emit(i, "verdict", "short verdict sentence; say who does what", mm.group(1), "check")
+        body = m[lab.end():] if lab else m
+        if RE_BOLD_MID.search(body):
+            emit(i, "bold", "bold mid-sentence; allowed only where a term is defined", s, "check")
+    if cur: paras.append(cur)
+    lengths, commas, colons, semis = [], 0, 0, 0
+    for para in paras:
+        text = " ".join(t.strip() for _, t in para)
+        text = re.sub(r"\*\*|https?://\S+", "", text)
+        for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9(\[])", text):
+            words = sent.split()
+            if len(words) < 3:
+                continue
+            n = para[0][0]
+            lengths.append(len(words)); c = len(re.findall(r"(?<!\d),|,(?!\d)", sent)); commas += c
+            inner = sent.rstrip().rstrip(":")  # a colon that ends a paragraph introduces a list or a display
+            col = len(re.findall(r"(?<!\d):(?!\d)", inner)); colons += col; semis += sent.count(";")
+            if col:
+                emit(n, "prose", "colon inside running prose; split into two sentences or use a list", sent, "check")
+            if ";" in sent:
+                emit(n, "prose", "semicolon; make two sentences", sent, "check")
+            if c >= 3:
+                emit(n, "prose", f"{c} commas in one sentence; split it", sent, "check")
+            if len(words) > 35:
+                emit(n, "prose", f"{len(words)}-word sentence; split it", sent, "check")
+    if len(lengths) >= 5:
+        mean = sum(lengths) / len(lengths)
+        sd = (sum((x - mean) ** 2 for x in lengths) / len(lengths)) ** 0.5
+        k = len(lengths)
+        out.append(f"{rel}: stats {k} sentences, {mean:.1f} words each (spread {sd:.1f}), "
+                   f"{commas / k:.2f} commas per sentence, {100 * colons / k:.0f} colons and {100 * semis / k:.0f} semicolons per 100 sentences")
+    return errors
+
+
+def own_writing():
+    """original.md and summary.md of every item whose kind is own (notes, drafts, reports, design), as bin/km decides it"""
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader("km", os.path.join(ROOT, "bin", "km"))
+    spec = importlib.util.spec_from_loader("km", loader); km = importlib.util.module_from_spec(spec); loader.exec_module(km)
+    out = []
+    for i in km.items():
+        if km.published(i): continue
+        for f in ("original.md", "summary.md", "study.md"):
+            p = os.path.join(i["_dir"], f)
+            if os.path.exists(p): out.append(p)
+    return out
+
+
+def resolve(arg):
+    if re.fullmatch(r"\d{4}", arg):
+        d = subprocess.run([os.path.join(ROOT, "bin", "km"), "path", arg],
+                           capture_output=True, text=True).stdout.strip()
+        return [os.path.join(d, f) for f in ("original.md", "summary.md")
+                if d and os.path.exists(os.path.join(d, f))]
+    return [arg]
+
+
+def main(argv):
+    quiet = "--quiet" in argv
+    args = [a for a in argv if not a.startswith("--")]
+    paths = own_writing() if "--all" in argv else [p for a in args for p in resolve(a)]
+    if not paths:
+        print(__doc__)
+        return 2
+    out, errors = [], 0
+    for p in paths:
+        errors += check_file(p, out)
+    if not quiet:
+        print("\n".join(out))
+    checks = sum(1 for o in out if " check: " in o)
+    print(f"stylecheck: {len(paths)} files, {errors} errors, {checks} checks")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

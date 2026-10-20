@@ -1,7 +1,7 @@
 # design — digest
 
-Decisions about how this library and its rules work: why the layout looks the way it does, changes to AGENTS.md, the tools and the hooks. Not for outside material.
+The design record: dated decisions about how this library works, each with the user's own words. A change to the design adds an entry to the record; it never becomes a new item.
 
 ## Items (1)  `id | date | tags | title — digest`
 
-- 0001 | 2026-09-17 | design,framework,memory | **The carrel framework: three layers, hierarchical digests, write-through, standing rules** — One agent, three layers per item (original, one-page summary, one-line digest), a root digest that lists areas only so session-start context stays a few hundred tokens, and rules that file material on arrival and recall by descending the layers.
+- 0001 | 2026-10-20 | design,record | **Design record** — The dated decisions about how this library works, each with the user's words; a design change adds an entry here, never a new item.

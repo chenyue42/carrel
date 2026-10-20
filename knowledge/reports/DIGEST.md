@@ -1,4 +1,4 @@
 # reports — digest
 
-Finished work products the agent produced for a user: answers, analyses, comparisons, write-ups. Each report names the items it drew on.
+The agent's finished work products: answers, analyses and comparisons that the front desk can hand over without redoing the work.
 

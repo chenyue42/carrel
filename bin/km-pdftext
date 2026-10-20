@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""km-pdftext <file.pdf> [out.md]  — stdlib-only PDF text extraction (no pdftotext here).
+
+Walks the page tree in order, reading object streams, each page's fonts and their ToUnicode
+maps or /Differences encodings, and Form XObjects. Text operators (Tj, TJ, ', ", Td, TD, T*,
+Tm, Ts) become lines; kerning gaps inside TJ arrays become spaces; a small raise or drop of
+the baseline is written as ^ or _ before the raised or lowered text, so $D^{-1}$ comes out as
+"D^−1" and $x_i$ as "x_i". If the structured pass finds little text, the older stream-by-stream
+pass (fonts ignored) is used instead. Good enough to read, grep and summarise a paper; not a
+faithful layout, and table cells may be out of order — check numbers against the PDF."""
+import sys, re, zlib
+
+def decode_pdf_string(b):
+    out = bytearray(); i = 0
+    while i < len(b):
+        c = b[i]
+        if c == 0x5c and i + 1 < len(b):
+            n = b[i+1]
+            if n in b'nrtbf': out += {0x6e:b'\n',0x72:b'\r',0x74:b'\t',0x62:b'\b',0x66:b'\f'}[n]; i += 2
+            elif 0x30 <= n <= 0x37:
+                j = i + 1; oct_ = b''
+                while j < len(b) and len(oct_) < 3 and 0x30 <= b[j] <= 0x37: oct_ += bytes([b[j]]); j += 1
+                out.append(int(oct_, 8) & 0xff); i = j
+            elif n in b'\r\n': i += 2
+            else: out.append(n); i += 2
+        else: out.append(c); i += 1
+    return bytes(out)
+
+TOK = re.compile(rb'\((?:\\.|[^\\()])*\)|<<|>>|<[0-9A-Fa-f\s]*>|\[|\]|[-+]?\d*\.?\d+|/[^\s/\[\]<>(){}%]*|[A-Za-z\'"*]+|\S')
+NUM = re.compile(rb'[-+]?\d*\.?\d+')
+TEXTOBJ = re.compile(rb'(?<![A-Za-z])BT(?![A-Za-z])(.*?)(?<![A-Za-z])ET(?![A-Za-z])', re.S)
+OUTSIDE = re.compile(rb'/([^\s/\[\]<>()]+)\s+(?:([-+]?\d*\.?\d+)\s+Tf|Do)(?![A-Za-z])')
+
+# ---------- the older pass: every content stream in file order, fonts ignored ----------
+
+def _strings_in_array(tokens):
+    parts = []
+    for t in tokens:
+        if t.startswith(b'('): parts.append(decode_pdf_string(t[1:-1]))
+        elif t.startswith(b'<'):
+            h = re.sub(rb'\s', b'', t[1:-1])
+            try: parts.append(bytes.fromhex(h.decode()))
+            except Exception: pass
+        else:
+            try:
+                if float(t) < -150: parts.append(b' ')
+            except ValueError: pass
+    return b''.join(parts)
+
+def _stream_text_raw(s):
+    out = []; cur = bytearray(); stack = []; arr = None
+    def flush():
+        nonlocal cur
+        if cur.strip(): out.append(bytes(cur))
+        cur = bytearray()
+    for t in TOK.findall(s):
+        if arr is not None:
+            if t == b']': cur += _strings_in_array(arr); arr = None
+            else: arr.append(t)
+            continue
+        if t == b'[': arr = []; continue
+        if t.startswith((b'(', b'<')) and t != b'<<': stack.append(t); continue
+        if t == b'Tj':
+            if stack: cur += _strings_in_array(stack[-1:])
+            stack.clear()
+        elif t in (b"'", b'"'):
+            flush()
+            if stack: cur += _strings_in_array(stack[-1:])
+            stack.clear()
+        elif t in (b'Td', b'TD', b'T*', b'Tm', b'ET'):
+            if t in (b'Td', b'TD') and len(stack) >= 2:
+                try:
+                    if abs(float(stack[-1])) < 0.5: cur += b' '; stack.clear(); continue
+                except ValueError: pass
+            flush(); stack.clear()
+        elif NUM.fullmatch(t): stack.append(t)
+        else: stack.clear()
+    flush()
+    return out
+
+def _inflate(s):
+    try: return zlib.decompress(s)
+    except Exception:
+        try: return zlib.decompressobj().decompress(s)
+        except Exception: return None
+
+def extract_raw(data):
+    lines = []
+    for m in re.finditer(rb'stream\r?\n(.*?)\r?\nendstream', data, re.S):
+        s = _inflate(m.group(1))
+        if s is None or b'BT' not in s: continue
+        lines += _stream_text_raw(s)
+    return b'\n'.join(lines).decode('latin-1')
+
+# ---------- the structured pass ----------
+
+GLYPHS = {'fi':'fi','fl':'fl','ff':'ff','ffi':'ffi','ffl':'ffl','minus':'−','endash':'–','emdash':'—',
+    'quoteright':'’','quoteleft':'‘','quotedblright':'”','quotedblleft':'“','quotesingle':"'",'bullet':'•',
+    'periodcentered':'·','multiply':'×','divide':'÷','plusminus':'±','lessequal':'≤','greaterequal':'≥',
+    'notequal':'≠','approxequal':'≈','infinity':'∞','element':'∈','notelement':'∉','summation':'∑',
+    'product':'∏','integral':'∫','radical':'√','partialdiff':'∂','arrowright':'→','arrowleft':'←',
+    'arrowdblright':'⇒','logicaland':'∧','logicalor':'∨','union':'∪','intersection':'∩','propersubset':'⊂',
+    'reflexsubset':'⊆','emptyset':'∅','dotlessi':'ı','germandbls':'ß','dagger':'†','daggerdbl':'‡',
+    'section':'§','paragraph':'¶','copyright':'©','registered':'®','degree':'°','ellipsis':'…',
+    'alpha':'α','beta':'β','gamma':'γ','delta':'δ','epsilon':'ε','zeta':'ζ','eta':'η','theta':'θ',
+    'iota':'ι','kappa':'κ','lambda':'λ','mu':'μ','nu':'ν','xi':'ξ','pi':'π','rho':'ρ','sigma':'σ',
+    'tau':'τ','upsilon':'υ','phi':'φ','chi':'χ','psi':'ψ','omega':'ω','Gamma':'Γ','Delta':'Δ',
+    'Theta':'Θ','Lambda':'Λ','Xi':'Ξ','Pi':'Π','Sigma':'Σ','Phi':'Φ','Psi':'Ψ','Omega':'Ω',
+    'space':' ','exclam':'!','quotedbl':'"','numbersign':'#','dollar':'$','percent':'%','ampersand':'&',
+    'parenleft':'(','parenright':')','asterisk':'*','plus':'+','comma':',','hyphen':'-','period':'.',
+    'slash':'/','colon':':','semicolon':';','less':'<','equal':'=','greater':'>','question':'?','at':'@',
+    'bracketleft':'[','backslash':'\\','bracketright':']','asciicircum':'^','underscore':'_','grave':'`',
+    'braceleft':'{','bar':'|','braceright':'}','asciitilde':'~','zero':'0','one':'1','two':'2','three':'3',
+    'four':'4','five':'5','six':'6','seven':'7','eight':'8','nine':'9'}
+
+def glyph_char(name):
+    if name in GLYPHS: return GLYPHS[name]
+    if len(name) == 1: return name
+    m = re.fullmatch(r'uni([0-9A-Fa-f]{4,6})', name) or re.fullmatch(r'u([0-9A-Fa-f]{4,6})', name)
+    if m:
+        try: return chr(int(m.group(1), 16))
+        except ValueError: return None
+    base = name.split('.')[0]
+    if base != name: return glyph_char(base)
+    return None
+
+class PDF:
+    def __init__(self, data):
+        self.data = data; self.objs = {}
+        for m in re.finditer(rb'(\d+)\s+(\d+)\s+obj\b', data):
+            num = int(m.group(1)); start = m.end()
+            end = data.find(b'endobj', start)
+            if end < 0: continue
+            body = data[start:end]
+            sm = re.search(rb'stream\r?\n', body)
+            if sm and b'<<' in body[:sm.start()]:
+                d = body[:sm.start()]
+                lm = re.search(rb'/Length\s+(\d+)(?!\s+\d+\s+R)', d)
+                abs_s = start + sm.end()
+                if lm and data[abs_s + int(lm.group(1)):abs_s + int(lm.group(1)) + 30].lstrip().startswith(b'endstream'):
+                    s = data[abs_s:abs_s + int(lm.group(1))]
+                else:
+                    e = data.find(b'endstream', abs_s); s = data[abs_s:e].rstrip(b'\r\n')
+                    end = data.find(b'endobj', e)
+                self.objs[num] = (d, s)
+            else:
+                self.objs[num] = (body, None)
+        for num, (d, s) in list(self.objs.items()):
+            if s is not None and re.search(rb'/Type\s*/ObjStm', d):
+                raw = self.stream(num)
+                n = re.search(rb'/N\s+(\d+)', d); first = re.search(rb'/First\s+(\d+)', d)
+                if not raw or not n or not first: continue
+                n, first = int(n.group(1)), int(first.group(1))
+                hdr = [int(x) for x in re.findall(rb'\d+', raw[:first])][:2 * n]
+                pairs = [(hdr[i], hdr[i + 1]) for i in range(0, len(hdr) - 1, 2)]
+                for i, (onum, off) in enumerate(pairs):
+                    end = pairs[i + 1][1] if i + 1 < len(pairs) else len(raw) - first
+                    if onum not in self.objs or self.objs[onum][1] is None:
+                        self.objs[onum] = (raw[first + off:first + end], None)
+
+    def body(self, num): return self.objs.get(num, (b'', None))[0]
+
+    def stream(self, num):
+        d, s = self.objs.get(num, (b'', None))
+        if s is None: return b''
+        if b'FlateDecode' in d:
+            r = _inflate(s); return r if r is not None else b''
+        if re.search(rb'/Filter', d): return b''
+        return s
+
+    def value(self, body, key):
+        """bytes of /key's value in body: an inline dict or array, or the referenced object's body"""
+        m = re.search(rb'/' + key + rb'\s*(\d+)\s+\d+\s+R', body)
+        if m: return self.body(int(m.group(1)))
+        m = re.search(rb'/' + key + rb'\s*(<<|\[)', body)
+        if not m: return b''
+        open_, close = (b'<<', b'>>') if m.group(1) == b'<<' else (b'[', b']')
+        i = m.start(1); depth = 0; j = i
+        while j < len(body):
+            if body[j:j + len(open_)] == open_: depth += 1; j += len(open_)
+            elif body[j:j + len(close)] == close:
+                depth -= 1; j += len(close)
+                if depth == 0: return body[i:j]
+            else: j += 1
+        return body[i:]
+
+    def pages(self):
+        root = next((n for n, (d, _) in self.objs.items() if re.search(rb'/Type\s*/Catalog', d)), None)
+        out = []; seen = set()
+        def walk(num, inherited):
+            if num in seen: return
+            seen.add(num); d = self.body(num)
+            res = self.value(d, b'Resources') or inherited
+            if re.search(rb'/Type\s*/Pages', d):
+                kids = self.value(d, b'Kids')
+                for r in re.findall(rb'(\d+)\s+\d+\s+R', kids): walk(int(r), res)
+            elif re.search(rb'/Type\s*/Page\b', d): out.append((num, res))
+        if root is not None:
+            pr = re.search(rb'/Pages\s*(\d+)\s+\d+\s+R', self.body(root))
+            if pr: walk(int(pr.group(1)), b'')
+        if not out:
+            out = [(n, self.value(d, b'Resources')) for n, (d, _) in sorted(self.objs.items())
+                   if re.search(rb'/Type\s*/Page\b', d)]
+        return out
+
+    def cmap(self, num):
+        cm = {}; s = self.stream(num)
+        for blk in re.findall(rb'beginbfchar(.*?)endbfchar', s, re.S):
+            for a, b in re.findall(rb'<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]*)>', blk):
+                try: cm[int(a, 16)] = bytes.fromhex(b.decode()).decode('utf-16-be', 'replace')
+                except Exception: pass
+        for blk in re.findall(rb'beginbfrange(.*?)endbfrange', s, re.S):
+            for m in re.finditer(rb'<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(<[0-9A-Fa-f]+>|\[.*?\])', blk, re.S):
+                lo, hi, t = int(m.group(1), 16), int(m.group(2), 16), m.group(3)
+                if t.startswith(b'<'):
+                    try: base = bytes.fromhex(t[1:-1].decode()).decode('utf-16-be')
+                    except Exception: continue
+                    for c in range(lo, min(hi, lo + 65535) + 1):
+                        try: cm[c] = base[:-1] + chr(ord(base[-1]) + c - lo)
+                        except Exception: pass
+                else:
+                    for c, h in zip(range(lo, hi + 1), re.findall(rb'<([0-9A-Fa-f]+)>', t)):
+                        try: cm[c] = bytes.fromhex(h.decode()).decode('utf-16-be', 'replace')
+                        except Exception: pass
+        return cm
+
+    def font(self, num):
+        d = self.body(num)
+        two_byte = bool(re.search(rb'/Subtype\s*/Type0', d))
+        tm = re.search(rb'/ToUnicode\s*(\d+)\s+\d+\s+R', d)
+        cmap = self.cmap(int(tm.group(1))) if tm else {}
+        diffs = {}
+        enc = self.value(d, b'Encoding')
+        dm = re.search(rb'/Differences\s*\[(.*?)\]', enc, re.S) if enc else None
+        if dm:
+            code = 0
+            for t in re.findall(rb'\d+|/[^\s/\[\]]+', dm.group(1)):
+                if t.startswith(b'/'):
+                    ch = glyph_char(t[1:].decode('latin-1'))
+                    if ch is not None: diffs[code] = ch
+                    code += 1
+                else: code = int(t)
+        return two_byte, cmap, diffs
+
+def page_text(pdf, content, resources, fonts_cache, depth=0):
+    fontd = pdf.value(resources, b'Font') if resources else b''
+    fonts = {m.group(1): int(m.group(2)) for m in re.finditer(rb'/([^\s/\[\]<>()]+)\s*(\d+)\s+\d+\s+R', fontd)}
+    xod = pdf.value(resources, b'XObject') if resources else b''
+    xobjs = {m.group(1): int(m.group(2)) for m in re.finditer(rb'/([^\s/\[\]<>()]+)\s*(\d+)\s+\d+\s+R', xod)}
+    lines = []; cur = []; script = ''
+    st = {'font': None, 'size': 1.0, 'tm': [1, 0, 0, 1, 0, 0], 'lm': [1, 0, 0, 1, 0, 0], 'lead': 0.0, 'rise': 0.0,
+          'base': None}
+    def finfo():
+        num = fonts.get(st['font'])
+        if num is None: return (False, {}, {})
+        if num not in fonts_cache: fonts_cache[num] = pdf.font(num)
+        return fonts_cache[num]
+    def decode(tok):
+        if tok.startswith(b'('): raw = decode_pdf_string(tok[1:-1])
+        else:
+            try: raw = bytes.fromhex(re.sub(rb'\s', b'', tok[1:-1]).decode() + ('0' if len(re.sub(rb'\s', b'', tok[1:-1])) % 2 else ''))
+            except Exception: return ''
+        two, cmap, diffs = finfo()
+        if two:
+            return ''.join(cmap.get(raw[i] << 8 | raw[i + 1], '') for i in range(0, len(raw) - 1, 2))
+        out = []
+        for b in raw:
+            if b in cmap: out.append(cmap[b])
+            elif b in diffs: out.append(diffs[b])
+            elif b >= 32: out.append(chr(b))
+        return ''.join(out)
+    def height():
+        return max(abs(st['size'] * st['tm'][3]), abs(st['size'] * st['tm'][0]), 1e-6)
+    def emit(text):
+        nonlocal cur, script
+        if not text: return
+        y = st['tm'][5] + st['rise'] * abs(st['tm'][3])
+        h = height()
+        if st['base'] is None: st['base'] = y
+        dy = y - st['base']
+        if abs(dy) >= 0.7 * h and not (script and abs(dy) < 1.2 * h):
+            flush(); st['base'] = y; dy = 0
+        want = '^' if dy > 0.15 * h else ('_' if dy < -0.15 * h else '')
+        if want and want != script: cur.append(want)
+        script = want
+        cur.append(text)
+    def flush():
+        nonlocal cur, script
+        s = ''.join(cur)
+        if s.strip(): lines.append(s)
+        cur = []; script = ''; st['base'] = None
+    def move(tx, ty):
+        lm = st['lm']
+        e = lm[4] + tx * lm[0] + ty * lm[2]; f = lm[5] + tx * lm[1] + ty * lm[3]
+        st['lm'] = [lm[0], lm[1], lm[2], lm[3], e, f]; st['tm'] = list(st['lm'])
+        if cur and cur[-1] and not cur[-1].endswith(' ') and abs(tx) > 0: cur.append(' ')
+    def do_xobject(name):
+        num = xobjs.get(name)
+        if num is not None and depth < 4 and re.search(rb'/Subtype\s*/Form', pdf.body(num)):
+            flush()
+            res = pdf.value(pdf.body(num), b'Resources') or resources
+            lines.extend(page_text(pdf, pdf.stream(num), res, fonts_cache, depth + 1))
+    def outside(seg):
+        # between text objects only font changes and Form XObjects matter; path and image operators are skipped
+        for m in OUTSIDE.finditer(seg):
+            if m.group(2) is not None: st['font'] = m.group(1); st['size'] = float(m.group(2))
+            else: do_xobject(m.group(1))
+    def run(seg):
+        stack = []; arr = None
+        for t in TOK.findall(seg):
+            if arr is not None:
+                if t == b']':
+                    parts = []
+                    for a in arr:
+                        if a[:1] in (b'(', b'<'): parts.append(decode(a))
+                        else:
+                            try:
+                                if float(a) < -180: parts.append(' ')
+                            except ValueError: pass
+                    emit(''.join(parts)); arr = None
+                else: arr.append(t)
+                continue
+            if t == b'[': arr = []; continue
+            if t in (b'<<', b'>>'): stack.clear(); continue
+            if t[:1] in (b'(', b'<', b'/') or NUM.fullmatch(t): stack.append(t); continue
+            try:
+                if t == b'Tf' and len(stack) >= 2:
+                    st['font'] = stack[-2][1:]; st['size'] = float(stack[-1])
+                elif t == b'Tj' and stack: emit(decode(stack[-1]))
+                elif t in (b"'", b'"') and stack:
+                    move(0, -st['lead']); emit(decode(stack[-1]))
+                elif t == b'Td' and len(stack) >= 2: move(float(stack[-2]), float(stack[-1]))
+                elif t == b'TD' and len(stack) >= 2:
+                    st['lead'] = -float(stack[-1]); move(float(stack[-2]), float(stack[-1]))
+                elif t == b'T*': move(0, -st['lead'])
+                elif t == b'TL' and stack: st['lead'] = float(stack[-1])
+                elif t == b'Ts' and stack: st['rise'] = float(stack[-1])
+                elif t == b'Tm' and len(stack) >= 6:
+                    m = [float(x) for x in stack[-6:]]
+                    if cur and abs(m[5] - st['tm'][5]) < 0.15 * height() and not cur[-1].endswith(' '): cur.append(' ')
+                    st['tm'] = m; st['lm'] = list(m)
+                elif t == b'Do' and stack: do_xobject(stack[-1][1:])
+            except (ValueError, IndexError): pass
+            stack.clear()
+    pos = 0
+    for blk in TEXTOBJ.finditer(content):
+        outside(content[pos:blk.start()]); pos = blk.end()
+        st['tm'] = [1, 0, 0, 1, 0, 0]; st['lm'] = [1, 0, 0, 1, 0, 0]
+        run(blk.group(1))
+    outside(content[pos:])
+    flush()
+    return lines
+
+def extract_structured(data):
+    pdf = PDF(data); cache = {}; out = []
+    for num, res in pdf.pages():
+        d = pdf.body(num)
+        cm = re.search(rb'/Contents\s*(\[.*?\]|\d+\s+\d+\s+R)', d, re.S)
+        content = b''
+        if cm:
+            for r in re.findall(rb'(\d+)\s+\d+\s+R', cm.group(1)):
+                body = pdf.body(int(r))
+                if pdf.objs.get(int(r), (b'', None))[1] is None and body.strip().startswith(b'['):
+                    for r2 in re.findall(rb'(\d+)\s+\d+\s+R', body): content += pdf.stream(int(r2)) + b'\n'
+                else: content += pdf.stream(int(r)) + b'\n'
+        out += page_text(pdf, content, res, cache)
+        out.append('\f')
+    return '\n'.join(out)
+
+def words(txt): return len(re.findall(r'[A-Za-z]{3,}', txt))
+
+def tidy(txt):
+    txt = txt.replace('ﬀ', 'ff').replace('ﬁ', 'fi').replace('ﬂ', 'fl').replace('ﬃ', 'ffi').replace('ﬄ', 'ffl')
+    txt = re.sub(r'-\n(?=[a-z])', '', txt)
+    txt = re.sub(r'[ \t]+', ' ', txt)
+    return txt
+
+def extract(path):
+    data = open(path, 'rb').read()
+    try: s = extract_structured(data)
+    except Exception: s = ''
+    r = extract_raw(data) if words(s) < 2000 else ''
+    return tidy(s if words(s) >= 0.8 * words(r) else r)
+
+if __name__ == '__main__':
+    if len(sys.argv) < 2: print(__doc__); sys.exit(1)
+    txt = extract(sys.argv[1])
+    if len(sys.argv) > 2: open(sys.argv[2], 'w').write(txt); print(f"{len(txt)} chars -> {sys.argv[2]}")
+    else: sys.stdout.write(txt)

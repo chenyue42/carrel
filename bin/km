@@ -1,33 +1,42 @@
 #!/usr/bin/env python3
-"""km — knowledge manager for carrel: an agent's explicit, inspectable memory on disk (built for many items).
+"""km — the library tool for carrel: an agent's explicit, inspectable memory on disk.
 
 Layout
-  knowledge/<area>[/<sub>...]/ABOUT.md        one paragraph: what belongs in this area (master-written)
+  knowledge/<area>[/<sub>...]/ABOUT.md        one paragraph: what belongs in this area (agent-written)
   knowledge/<area>[/<sub>...]/DIGEST.md       generated: direct items one line each; child areas by ABOUT + count
-  knowledge/<area>/NNNN-<slug>/original.<ext> the uncompressed material, never edited
-  knowledge/<area>/NNNN-<slug>/summary.md     frontmatter (id,title,date,source,tags,digest) + one-page summary
-  DIGEST.md                                   generated: the ROOT digest = areas only (about + count + recent);
-                                              bounded size, injected at session start / after compaction
+  knowledge/<area>/NNNN-<slug>/original.<ext> the material: a source's original is never edited, our own writing is revised in place
+  knowledge/<area>/NNNN-<slug>/summary.md     frontmatter (id,title,kind,date,source,tags,digest) + the summary or card
+  knowledge/<area>/NNNN-<slug>/study.md       optional: our questions about a source and its links to our work
+  DIGEST.md                                   generated: the ROOT digest = areas only (about + count + recent)
+  LOCAL.md  STYLE.md  PLAYBOOK.md             this library's own rules, writing rules and lessons (id-tagged bullets)
 
-Commands
-  km init                            create knowledge/, inbox/, LOG.md, PLAYBOOK.md, DIGEST.md if missing
-  km add PATH|- --area A[/B] --title T [--tags a,b] [--source S] [--ext md] [--move]
+Item lifecycle (every verb writes one line to knowledge/LOG.md; git keeps every old version)
+  km add PATH|- --area A[/B] --title T [--kind source|own] [--tags a,b] [--source S] [--ext md] [--move]
+  km revise ID --why W               after editing an item in place: log it and restamp the digests
+  km mv ID AREA [--why W]            move an item to another area (the id stays)
+  km rm ID... [--into KEEP] --why W  remove items whose content now lives elsewhere (refused while anything cites them)
+
+Rules (id-tagged bullets, edited by delta: add TEXT [--section S] | edit ID TEXT | retire ID | show)
+  km rules     LOCAL.md     this library's own standing rules (L001...)
+  km style     STYLE.md     the user's writing rules (S001...)
+  km playbook  PLAYBOOK.md  lessons the agent distilled (P001...)
+
+Finding and upkeep
+  km init                            make an empty library usable
   km area A[/B] [--about "text"]     create an area or set its ABOUT paragraph
   km areas                           list areas with item counts and ABOUT status
   km digest                          rebuild every DIGEST.md; prints root size and warnings
-  km find WORD... [--area A] [--deep] search digest lines, then summaries, then originals (all three with --deep)
-  km grep WORD... [--area A|--id N]  matching lines inside originals (the exact passage), --max N per item
+  km find WORD... [--area A] [--deep] search digest lines, then summaries, then originals
+  km grep WORD... [--area A|--id N]  matching lines inside originals (the exact passage)
   km ls [--area A] [--recent N]      list items
-  km show ID                         print an item's summary.md
+  km show ID [--study]               print an item's summary.md (or its study.md)
   km path ID                         print an item's directory
-  km inbox                           list files waiting in inbox/
-  km lint [--quiet]                  health check: TODOs, missing ABOUT, broken links, orphans, duplicates, budgets
   km links ID                        what an item links to and what links to it
-  km supersede OLD NEW [--why]       mark OLD superseded by NEW (kept, dated invalid; never deleted)
-  km playbook [add TEXT --section S | edit PID TEXT | retire PID]  lessons in PLAYBOOK.md, edited by delta
+  km inbox                           list files waiting in inbox/
+  km lint [--quiet]                  health check: TODOs, ABOUTs, links, lengths, edited sources, budgets
   km log [TEXT] [--kind K] [--last N] append a line to knowledge/LOG.md, or show the last N entries
 """
-import sys, os, re, glob, argparse, datetime, shutil, fcntl, contextlib, signal
+import sys, os, re, glob, argparse, datetime, shutil, fcntl, contextlib, signal, subprocess
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # quiet exit when piped into head
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,6 +46,7 @@ LOCK = os.path.join(KB, ".lock")
 ROOT_BUDGET_TOKENS = 3000      # warn when the root digest grows past this
 AREA_SPLIT_HINT = 60           # suggest sub-areas when a single area holds more direct items than this
 RECENT = 3
+SUMMARY_WORDS = 1000          # lint warns when a summary or card grows past this: a summary is an index, not a retelling
 
 def today(): return datetime.date.today().isoformat()
 def slug(s): return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:48]
@@ -62,38 +72,46 @@ def read_fm(path):
 
 def is_item(d): return os.path.isfile(os.path.join(d, "summary.md"))
 
+STUDY = "study.md"
+def study_text(i):
+    """the item's study page (our questions about a paper and its links to our work), or ''"""
+    p = os.path.join(i["_dir"], STUDY)
+    return open(p, encoding="utf-8", errors="replace").read() if os.path.isfile(p) else ""
+
 LOG = os.path.join(KB, "LOG.md")
 def log(kind, text):
     """append-only record of what happened to the library (Karpathy's log.md)"""
     new = not os.path.exists(LOG)
     with open(LOG, "a", encoding="utf-8") as f:
-        if new: f.write("# LOG — append-only record of ingests, moves, reports and lint runs\n\n")
+        if new: f.write("# LOG — one line per change to the library, append-only\n\n")
         f.write(f"## [{datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}] {kind} | {text}\n")
 
 RECENT_FILE = os.path.join(KB, ".recent")
 def touch(cid, n=12):
-    """remember the last n item ids the master touched (re-injected after compaction, item 0050/0038)"""
+    """remember the last n item ids the agent touched (printed again after compaction)"""
     ids = [l.strip() for l in open(RECENT_FILE, encoding="utf-8").read().splitlines() if l.strip()] if os.path.exists(RECENT_FILE) else []
     ids = [i for i in ids if i != cid] + [cid]
     open(RECENT_FILE, "w", encoding="utf-8").write("\n".join(ids[-n:]) + "\n")
 
 PLAYBOOK = os.path.join(ROOT, "PLAYBOOK.md"); PLAYBOOK_BUDGET = 1000
+STYLE = os.path.join(ROOT, "STYLE.md"); STYLE_BUDGET = 1500
+LOCAL = os.path.join(ROOT, "LOCAL.md"); LOCAL_BUDGET = 1500
 def write_fm(path, fm, body):
-    keys = ["id", "title", "date", "modified", "source", "tags", "digest", "status", "superseded_by", "invalid_since"]
+    keys = ["id", "title", "kind", "date", "modified", "source", "tags", "digest"]
     lines = [f"{k}: {fm[k]}" for k in keys if fm.get(k) not in (None, "")]
     lines += [f"{k}: {v}" for k, v in fm.items() if k not in keys and not k.startswith("_")]
     open(path, "w", encoding="utf-8").write("---\n" + "\n".join(lines) + "\n---\n" + body)
 
-ID_RE = re.compile(r"(?<![\w.])(\d{4})(?![\w.])")
+ID_RE = re.compile(r"(?<![\w.])(\d{4})(?!\w|\.\d)")  # "see 0078." is a citation; "2410.16107" is not
 def ids_in(text, known, self_id=None):
     return sorted({m for m in ID_RE.findall(text) if m in known and m != self_id})
 
 def link_graph(all_items):
-    """outbound ids per item (from its summary body) and the inverse"""
+    """outbound ids per item (from its summary body and study page) and the inverse"""
     known = {i["id"] for i in all_items}; out, inn = {}, {i["id"]: set() for i in all_items}
     for i in all_items:
         _, body = read_fm(os.path.join(i["_dir"], "summary.md"))
-        out[i["id"]] = ids_in(body, known, i["id"])
+        out[i["id"]] = ids_in(body + "\n" + study_text(i), known, i["id"])
         for t in out[i["id"]]: inn[t].add(i["id"])
     return out, {k: sorted(v) for k, v in inn.items()}
 
@@ -125,20 +143,47 @@ def ensure_area(area, text=None):
     if text is not None: open(p, "w", encoding="utf-8").write(text.strip() + "\n")
     elif not os.path.exists(p): open(p, "w", encoding="utf-8").write("TODO: one paragraph — what belongs in this area, what does not, how it is organised.\n")
 
-def next_id():
+def max_id_ever():
+    """highest id present or ever added/removed per LOG.md, so a deleted id is never handed out again"""
     ids = [int(i.get("id", 0)) for i in items()] or [0]
-    return f"{max(ids)+1:04d}"
+    if os.path.exists(LOG):
+        ids += [int(m) for m in re.findall(r"\] (?:add|rm) \| (\d{4})", open(LOG, encoding="utf-8").read())]
+    return max(ids)
+
+def next_id():
+    return f"{max_id_ever()+1:04d}"
+
+SOURCE_AREAS = ("literature", "papers", "sources")
+def default_kind(area):
+    """an item filed under literature/, papers/ or sources/ is someone else's work; anything else is our own writing"""
+    return "source" if any(p in SOURCE_AREAS for p in area.split("/")) else "own"
+
+def published(i):
+    """a source (paper, page, code) is immutable and its original cites numbers, not our ids; `kind:` decides, else the area"""
+    return (i.get("kind") or default_kind(i["_area"].replace(os.sep, "/"))) == "source"
+
+def original_text(i):
+    out = []
+    for f in sorted(os.listdir(i["_dir"])):
+        if f.startswith("original.") and f.rsplit(".", 1)[-1] in ("md", "txt"):
+            out.append(open(os.path.join(i["_dir"], f), encoding="utf-8", errors="replace").read())
+    return "\n".join(out)
+
+def original_mentions(all_items, target):
+    """our own items (notes, reports, design) whose original text cites TARGET"""
+    return [i["id"] for i in all_items if i["id"] != target and not published(i) and target in ID_RE.findall(original_text(i))]
 
 def item_line(i, with_area=False):
     a = f" | {i['_area']}" if with_area else ""
-    sup = f" _(superseded by {i['superseded_by']} since {i.get('invalid_since','?')})_" if i.get("status") == "superseded" else ""
-    return f"- {i.get('id')}{a} | {i.get('date')} | {i.get('tags','')} | **{i.get('title')}**{sup} — {i.get('digest','')}"
+    st = " _(+ study page)_" if os.path.isfile(os.path.join(i["_dir"], STUDY)) else ""
+    return f"- {i.get('id')}{a} | {i.get('date')} | {i.get('tags','')} | **{i.get('title')}**{st} — {i.get('digest','')}"
 
 def stamp_modified(all_items):
-    """set `modified:` to the summary's mtime date when it is missing or older (Claude Code's modified field)"""
+    """set `modified:` to the summary's mtime date when it is missing or older (the site and digests show it)"""
     for i in all_items:
         p = os.path.join(i["_dir"], "summary.md")
-        m = datetime.date.fromtimestamp(os.path.getmtime(p)).isoformat()
+        sp = os.path.join(i["_dir"], STUDY)
+        m = datetime.date.fromtimestamp(max(os.path.getmtime(x) for x in (p, sp) if os.path.isfile(x))).isoformat()
         if i.get("modified") != m and (not i.get("modified") or m > i["modified"]):
             fm, body = read_fm(p); fm["modified"] = m; write_fm(p, fm, body); i["modified"] = m
 
@@ -175,7 +220,7 @@ def rebuild():
     # root digest: areas only
     top_subs, top_items = direct_children(None)
     root = ["# DIGEST — the library at a glance", "",
-            f"{len(all_items)} item{'s' if len(all_items)!=1 else ''} in {len(areas())} area{'s' if len(areas())!=1 else ''}. This page lists areas only; each area's `DIGEST.md` lists its items one line each;",
+            f"{len(all_items)} items in {len(areas())} areas. This page lists areas only; each area's `DIGEST.md` lists its items one line each;",
             "each item has `summary.md` (a page) and `original.*` (full text). Recall: this page → area digest → summary → original.", ""]
     for s in top_subs: root.append(area_block(s, all_items))
     if top_items:
@@ -200,9 +245,12 @@ def cmd_add(a):
         if data is not None: open(dst, "w", encoding="utf-8").write(data)
         elif a.move: shutil.move(a.path, dst)
         else: shutil.copyfile(a.path, dst)
+        kind = a.kind or default_kind(a.area)
+        body = ("TODO the summary: what the source says, as its authors wrote it, short enough to be an index" if kind == "source"
+                else "TODO the card: an abstract of a few sentences; the full text lives in the original")
         open(os.path.join(d, "summary.md"), "w", encoding="utf-8").write(
-            f"---\nid: {cid}\ntitle: {a.title}\ndate: {today()}\nsource: {a.source or a.path}\ntags: {a.tags or ''}\ndigest: TODO one sentence\n---\n\n# {a.title}\n\n## Summary\nTODO\n\n## Why it matters / how it connects\nTODO (name related item ids)\n")
-        log("add", f"{cid} [{a.area}] {a.title}"); touch(cid)
+            f"---\nid: {cid}\ntitle: {a.title}\nkind: {kind}\ndate: {today()}\nsource: {a.source or a.path}\ntags: {a.tags or ''}\ndigest: TODO one sentence\n---\n\n# {a.title}\n\n{body}\n\n## Related items\nTODO name related item ids\n")
+        log("add", f"{cid} [{a.area}] ({kind}) {a.title}"); touch(cid)
         rebuild()
     print(d)
 
@@ -226,9 +274,9 @@ def cmd_digest(a):
     for x in w: print("warning:", x)
 
 def _text_files(d):
-    """original.* and extra-* files of an item that are plain text"""
+    """original.*, extra-* and text.md (the extracted text beside a PDF original) of an item that are plain text"""
     for f in sorted(os.listdir(d)):
-        if (f.startswith("original.") or f.startswith("extra-")) and f.rsplit(".", 1)[-1] in ("md", "txt", "markdown", "html", "json", "csv"):
+        if (f.startswith("original.") or f.startswith("extra-") or f == "text.md") and f.rsplit(".", 1)[-1] in ("md", "txt", "markdown", "html", "json", "csv"):
             yield os.path.join(d, f)
 
 def grep_item(i, words, ctx=0, max_lines=3):
@@ -253,7 +301,7 @@ def rank_items(words, pool, n=5):
     docs = []
     for i in pool:
         _, body = read_fm(os.path.join(i["_dir"], "summary.md"))
-        docs.append((i, (i.get("title", "") + " " + i.get("tags", "") + " " + i.get("digest", "")).lower(), body.lower()))
+        docs.append((i, (i.get("title", "") + " " + i.get("tags", "") + " " + i.get("digest", "")).lower(), (body + " " + study_text(i)).lower()))
     N = len(docs) or 1; df = {}
     for _, h, b in docs:
         for w in set(re.findall(r"[a-z0-9][a-z0-9'-]*", h + " " + b)): df[w] = df.get(w, 0) + 1
@@ -279,10 +327,11 @@ def cmd_find(a):
         for i in pool:
             if i["id"] in seen: continue
             body = open(os.path.join(i["_dir"], "summary.md"), encoding="utf-8").read().lower()
-            if all(w in body for w in words): sh.append(i)
-        if sh: print(f"## summary hits ({len(sh)})")
-        for i in sh:
-            seen.add(i["id"]); print(f"{i['id']} [{i['_area']}] {i.get('title')}\n      {os.path.relpath(i['_dir'], ROOT)}/summary.md")
+            if all(w in body for w in words): sh.append((i, "summary.md"))
+            elif all(w in study_text(i).lower() for w in words): sh.append((i, STUDY))
+        if sh: print(f"## summary and study-page hits ({len(sh)})")
+        for i, f in sh:
+            seen.add(i["id"]); print(f"{i['id']} [{i['_area']}] {i.get('title')}\n      {os.path.relpath(i['_dir'], ROOT)}/{f}")
         if not sh and not hits: print("no digest or summary hits; searching originals...")
     if (not seen) or a.deep:
         oh = []
@@ -324,18 +373,25 @@ def find_item(cid):
         if int(i["id"]) == int(cid): return i
     sys.exit("no such id")
 
-def cmd_show(a): touch(find_item(a.id)["id"]); print(open(os.path.join(find_item(a.id)["_dir"], "summary.md")).read(), end="")
+def cmd_show(a):
+    i = find_item(a.id); touch(i["id"])
+    if a.study and not study_text(i): sys.exit(f"{i['id']} has no {STUDY}")
+    print(study_text(i) if a.study else open(os.path.join(i["_dir"], "summary.md"), encoding="utf-8").read(), end="")
 def cmd_path(a): touch(find_item(a.id)["id"]); print(find_item(a.id)["_dir"])
 
-def cmd_playbook(a):
-    """id-tagged lessons, edited by delta: add | edit ID TEXT | retire ID | show"""
-    text = open(PLAYBOOK, encoding="utf-8").read() if os.path.exists(PLAYBOOK) else "# PLAYBOOK\n"
-    ids = re.findall(r"^- (P\d{3}) ", text, re.M)
+def cmd_playbook(a): _bullets(a, PLAYBOOK, "P", PLAYBOOK_BUDGET, "playbook")
+def cmd_style(a): _bullets(a, STYLE, "S", STYLE_BUDGET, "style")
+def cmd_rules(a): _bullets(a, LOCAL, "L", LOCAL_BUDGET, "rules")
+
+def _bullets(a, path, pre, budget, name):
+    """id-tagged bullets, edited by delta: add | edit ID TEXT | retire ID | show (LOCAL.md rules, STYLE.md writing rules, PLAYBOOK.md lessons)"""
+    text = open(path, encoding="utf-8").read() if os.path.exists(path) else f"# {name.upper()}\n"
+    ids = re.findall(rf"^- ({pre}\d{{3}}) ", text, re.M)
     if a.op == "show" or not a.op: print(text, end=""); return
     if a.op == "add":
         a.text = ([a.id] if a.id else []) + list(a.text); a.id = None
         if not a.text: sys.exit("nothing to add")
-        nid = f"P{(max(int(i[1:]) for i in ids) + 1) if ids else 1:03d}"
+        nid = f"{pre}{(max(int(i[1:]) for i in ids) + 1) if ids else 1:03d}"
         sec = f"## {a.section}" if a.section else None
         line = f"- {nid} {' '.join(a.text)}\n"
         if sec and sec in text:
@@ -349,11 +405,11 @@ def cmd_playbook(a):
     elif a.op == "retire":
         m = re.search(rf"^- {a.id} .*$", text, re.M)
         if not m: sys.exit(f"no bullet {a.id}")
-        text = text[:m.start()] + text[m.end()+1:]
-        text = text.rstrip("\n") + ("\n\n## Retired\n" if "## Retired" not in text else "\n") + f"- {a.id} ({today()}) {m.group(0)[len(a.id)+3:]}\n"
-    open(PLAYBOOK, "w", encoding="utf-8").write(text)
-    log("playbook", f"{a.op} {a.id or ''} {' '.join(a.text)[:80]}".strip())
-    if tokens(text) > PLAYBOOK_BUDGET: print(f"warning: PLAYBOOK.md is ~{tokens(text)} tokens (> {PLAYBOOK_BUDGET}); retire or merge bullets")
+        text = text[:m.start()] + text[m.end()+1:]   # removed outright; git and LOG.md keep it
+        text = re.sub(r"\n## Retired\n+$", "\n", text)
+    open(path, "w", encoding="utf-8").write(text)
+    log(name, f"{a.op} {a.id or ''} {' '.join(a.text)[:80]}".strip())
+    if tokens(text) > budget: print(f"warning: {os.path.basename(path)} is ~{tokens(text)} tokens (> {budget}); retire or merge bullets")
 
 def cmd_log(a):
     if a.text: log(a.kind, " ".join(a.text)); print("logged")
@@ -362,16 +418,46 @@ def cmd_log(a):
         lines = [l for l in open(LOG, encoding="utf-8") if l.startswith("## [")]
         print("".join(lines[-a.last:]), end="")
 
-def cmd_supersede(a):
-    """mark OLD as superseded by NEW; nothing is deleted (Zep: date it invalid)"""
-    old, new = find_item(a.old), find_item(a.new)
+def cmd_rm(a):
+    """delete item folders whose content lives elsewhere; git keeps them. Refused while any item outside the set still cites one"""
+    all_items = items(); out, inn = link_graph(all_items)
+    targets = [find_item(x) for x in a.id]; ids = {i["id"] for i in targets}; blocked = []
+    keep = find_item(a.into) if a.into else None
+    if keep and keep["id"] in ids: sys.exit("--into names an item that is being removed")
+    for i in targets:
+        linkers = [t for t in inn[i["id"]] if t not in ids]
+        cited = [t for t in original_mentions(all_items, i["id"]) if t not in ids]
+        if linkers or cited:
+            blocked.append(f"{i['id']} is still cited by" + (f" summaries or study pages {', '.join(linkers)};" if linkers else "") + (f" originals {', '.join(cited)}" if cited else ""))
+    if blocked: sys.exit("repoint these citations first (to the item that now holds the content), then run km rm again:\n  " + "\n  ".join(blocked))
     with locked():
-        p = os.path.join(old["_dir"], "summary.md"); fm, body = read_fm(p)
-        fm["status"] = "superseded"; fm["superseded_by"] = new["id"]; fm["invalid_since"] = today()
-        write_fm(p, fm, body)
-        log("supersede", f"{old['id']} -> {new['id']}" + (f": {a.why}" if a.why else ""))
+        for i in targets:
+            shutil.rmtree(i["_dir"])
+            log("rm", f"{i['id']} {i.get('title')}" + (f" -> merged into {keep['id']}" if keep else "") + f": {a.why}")
         rebuild()
-    print(f"{old['id']} superseded by {new['id']} since {today()}")
+    for i in targets: print(f"{i['id']} removed ({i.get('title')})" + (f"; its content lives in {keep['id']}" if keep else ""))
+
+def cmd_revise(a):
+    """record an in-place revision of an item (our own writing, or a correction in a source's summary)"""
+    i = find_item(a.id)
+    with locked():
+        log("revise", f"{i['id']} {i.get('title')}: {a.why}"); touch(i["id"])
+        t, w = rebuild()
+    print(f"{i['id']} revision logged")
+    for x in w: print("warning:", x)
+
+def cmd_mv(a):
+    """move an item folder to another area; the id and every citation stay valid"""
+    i = find_item(a.id); dst_area = a.area.strip("/")
+    if i["_area"] == dst_area: sys.exit(f"{i['id']} is already in {dst_area}")
+    with locked():
+        ensure_area(dst_area)
+        dst = os.path.join(KB, dst_area, os.path.basename(i["_dir"]))
+        if os.path.exists(dst): sys.exit(f"{dst} exists")
+        shutil.move(i["_dir"], dst)
+        log("mv", f"{i['id']} {i['_area']} -> {dst_area}" + (f": {a.why}" if a.why else "")); touch(i["id"])
+        rebuild()
+    print(f"{i['id']} moved to {dst_area}" + ("" if about(dst_area) and not about(dst_area).startswith("TODO") else "; write its ABOUT with km area"))
 
 def cmd_links(a):
     all_items = items(); out, inn = link_graph(all_items); byid = {i["id"]: i for i in all_items}
@@ -381,19 +467,25 @@ def cmd_links(a):
     print(f"  linked from ({len(inn[i['id']])}):"); [print(f"    {t}  {byid[t].get('title')}") for t in inn[i["id"]]]
 
 def cmd_lint(a):
-    """health check: TODOs, missing ABOUT, broken/absent links, orphans, duplicates, superseded targets, budgets"""
+    """health check: TODOs, missing ABOUT, broken/absent links, orphans, duplicates, long summaries, edited sources, budgets"""
     all_items = items(); byid = {i["id"]: i for i in all_items}; out, inn = link_graph(all_items)
-    errs, warns = [], []
+    errs, warns, long = [], [], []; top = f"{max_id_ever():04d}"
     for i in all_items:
         p = os.path.join(i["_dir"], "summary.md"); fm, body = read_fm(p)
         if not i.get("digest") or i["digest"].startswith("TODO"): errs.append(f"{i['id']} digest is TODO")
         if re.search(r"^TODO", body, re.M): errs.append(f"{i['id']} summary body has TODO")
         if not any(f.startswith("original.") for f in os.listdir(i["_dir"])): errs.append(f"{i['id']} has no original.*")
-        if i.get("status") == "superseded" and i.get("superseded_by") not in byid: errs.append(f"{i['id']} superseded_by {i.get('superseded_by')} does not exist")
-        bad = [m for m in ID_RE.findall(body) if m not in byid and m < f"{len(all_items)+50:04d}" and m > "0000"]
+        if len(re.split(r"\s+", body.strip())) > SUMMARY_WORDS: long.append(i["id"])
+        bad = [m for m in ID_RE.findall(body + "\n" + study_text(i)) if m not in byid and "0000" < m <= top]
         if bad: warns.append(f"{i['id']} mentions ids that do not exist: {', '.join(sorted(set(bad)))}")
-        if not out[i["id"]] and i["_area"] != "reports": warns.append(f"{i['id']} links to no other item (add a Related items section)")
+        if re.search(r"^TODO", study_text(i), re.M): errs.append(f"{i['id']} study page has TODO")
+        if not published(i):
+            bad = [m for m in ID_RE.findall(original_text(i)) if m not in byid and "0000" < m <= top]
+            if bad: warns.append(f"{i['id']} original mentions ids that do not exist: {', '.join(sorted(set(bad)))}")
+        if not out[i["id"]] and i["_area"] not in ("reports", "design"): warns.append(f"{i['id']} links to no other item (add a Related items section)")
         if not inn[i["id"]] and i["_area"] not in ("reports", "design"): warns.append(f"{i['id']} orphan: no other item links to it")
+    if long: warns.append(f"{len(long)} summaries are longer than {SUMMARY_WORDS} words (a summary is an index; move detail to the original): {', '.join(long[:20])}" + (" ..." if len(long) > 20 else ""))
+    for p in edited_sources(all_items): errs.append(f"{p} is a source's original and was edited; restore it with git and put corrections in the summary")
     seen = {}
     for i in all_items:
         k = re.sub(r"[^a-z0-9]+", " ", i.get("title", "").lower()).strip()[:60]
@@ -403,27 +495,45 @@ def cmd_lint(a):
         ab = about(ar)
         if not ab or ab.startswith("TODO"): errs.append(f"area {ar} has no ABOUT paragraph")
     t, w = rebuild(); warns += w
-    log("lint", f"{len(errs)} errors, {len(warns)} warnings")
     for e in errs: print("ERROR  ", e)
     if not a.quiet:
         for x in warns: print("warn   ", x)
     print(f"lint: {len(all_items)} items, {len(errs)} errors, {len(warns)} warnings; root digest ~{t} tokens")
     if errs: sys.exit(1)
 
+def edited_sources(all_items):
+    """originals of sources that git sees as modified (an added file is fine; an edit is not)"""
+    try: st = subprocess.run(["git", "status", "--porcelain", "--", "knowledge"], cwd=ROOT, capture_output=True, text=True, timeout=20).stdout
+    except Exception: return []
+    dirs = {os.path.relpath(i["_dir"], ROOT): i for i in all_items if published(i)}
+    out = []
+    for line in st.splitlines():
+        if not line.startswith((" M", "M ", "MM")): continue
+        path = line[3:].strip()
+        if os.path.basename(path).startswith("original.") and os.path.dirname(path) in dirs: out.append(path)
+    return out
+
+TEMPLATES = {
+    LOCAL: "# Local rules\n\n"
+           "Rules that hold for this library only, on top of AGENTS.md. Each bullet is one rule the user decided.\n"
+           "Edit by delta with `bin/km rules add|edit|retire`. Never rewrite the file whole.\n\n## Rules\n",
+    STYLE: "# Writing rules\n\n"
+           "The user's rules for notes, reports and summaries. The user adds and sharpens them while reading.\n"
+           "Edit by delta with `bin/km style add|edit|retire`. Never rewrite the file whole.\n\n## Rules\n",
+    PLAYBOOK: "# Playbook\n\n"
+              "Lessons the agent learned. Add one when a task teaches something reusable, retire one when it stops being true.\n"
+              f"Budget about {PLAYBOOK_BUDGET} tokens. Edit by delta with `bin/km playbook add|edit|retire`.\n\n## Recall\n\n## Filing\n\n## Writing\n",
+}
+
 def cmd_init(a):
-    """make an empty library usable: folders, log, playbook, root digest"""
+    """make an empty library usable: inbox, log, rule files, root digest"""
     with locked():
         os.makedirs(INBOX, exist_ok=True)
         rd = os.path.join(INBOX, "README.md")
         if not os.path.exists(rd): open(rd, "w", encoding="utf-8").write("Drop files here. The agent files them into knowledge/ on its next turn and empties this folder.\n")
         if not os.path.exists(LOG): log("init", "library created")
-        if not os.path.exists(PLAYBOOK):
-            open(PLAYBOOK, "w", encoding="utf-8").write("# PLAYBOOK — lessons distilled across tasks (procedural memory)\n\n"
-                "Id-tagged bullets, edited by small deltas, never rewritten whole.\n"
-                "Add one when a task teaches something reusable; retire one when it stops being true.\n"
-                f"Budget: ~{PLAYBOOK_BUDGET} tokens. `bin/km playbook add|edit|retire`.\n\n## Recall\n\n## Ingest\n\n## Delegation\n\n## Writing\n")
-        for ar, ab in a.areas or []:
-            ensure_area(ar, ab)
+        for path, text in TEMPLATES.items():
+            if not os.path.exists(path): open(path, "w", encoding="utf-8").write(text)
         t, w = rebuild()
     print(f"library ready at {KB}; root DIGEST.md ~{t} tokens")
     for x in w: print("warning:", x)
@@ -436,21 +546,25 @@ def cmd_inbox(a):
 def main():
     ap = argparse.ArgumentParser(prog="km", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
-    s = sp.add_parser("init"); s.set_defaults(f=cmd_init, areas=None)
-    s = sp.add_parser("add"); s.add_argument("path"); s.add_argument("--area", required=True); s.add_argument("--title", required=True); s.add_argument("--tags"); s.add_argument("--source"); s.add_argument("--ext"); s.add_argument("--move", action="store_true"); s.set_defaults(f=cmd_add)
+    sp.add_parser("init").set_defaults(f=cmd_init)
+    s = sp.add_parser("add"); s.add_argument("path"); s.add_argument("--area", required=True); s.add_argument("--title", required=True); s.add_argument("--kind", choices=["source", "own"]); s.add_argument("--tags"); s.add_argument("--source"); s.add_argument("--ext"); s.add_argument("--move", action="store_true"); s.set_defaults(f=cmd_add)
+    s = sp.add_parser("revise"); s.add_argument("id"); s.add_argument("--why", required=True); s.set_defaults(f=cmd_revise)
+    s = sp.add_parser("mv"); s.add_argument("id"); s.add_argument("area"); s.add_argument("--why"); s.set_defaults(f=cmd_mv)
     s = sp.add_parser("area"); s.add_argument("area"); s.add_argument("--about"); s.set_defaults(f=cmd_area)
     sp.add_parser("areas").set_defaults(f=cmd_areas)
     sp.add_parser("digest").set_defaults(f=cmd_digest)
     s = sp.add_parser("find"); s.add_argument("words", nargs="+"); s.add_argument("--area"); s.add_argument("--deep", action="store_true", help="show digest, summary and original hits together"); s.set_defaults(f=cmd_find)
     s = sp.add_parser("grep"); s.add_argument("words", nargs="+"); s.add_argument("--area"); s.add_argument("--id"); s.add_argument("--max", type=int, default=8); s.set_defaults(f=cmd_grep)
     s = sp.add_parser("ls"); s.add_argument("--area"); s.add_argument("--recent", type=int); s.set_defaults(f=cmd_ls)
-    s = sp.add_parser("show"); s.add_argument("id"); s.set_defaults(f=cmd_show)
+    s = sp.add_parser("show"); s.add_argument("id"); s.add_argument("--study", action="store_true", help="print the study page instead of the summary"); s.set_defaults(f=cmd_show)
     s = sp.add_parser("path"); s.add_argument("id"); s.set_defaults(f=cmd_path)
     sp.add_parser("inbox").set_defaults(f=cmd_inbox)
     s = sp.add_parser("log"); s.add_argument("text", nargs="*"); s.add_argument("--kind", default="note"); s.add_argument("--last", type=int, default=15); s.set_defaults(f=cmd_log)
-    s = sp.add_parser("supersede"); s.add_argument("old"); s.add_argument("new"); s.add_argument("--why"); s.set_defaults(f=cmd_supersede)
+    s = sp.add_parser("rm"); s.add_argument("id", nargs="+"); s.add_argument("--into", help="the item that now holds the removed content"); s.add_argument("--why", required=True); s.set_defaults(f=cmd_rm)
     s = sp.add_parser("links"); s.add_argument("id"); s.set_defaults(f=cmd_links)
     s = sp.add_parser("playbook"); s.add_argument("op", nargs="?", choices=["show", "add", "edit", "retire"]); s.add_argument("id", nargs="?"); s.add_argument("text", nargs="*"); s.add_argument("--section"); s.set_defaults(f=cmd_playbook)
+    for name, f in (("style", cmd_style), ("rules", cmd_rules)):
+        s = sp.add_parser(name); s.add_argument("op", nargs="?", choices=["show", "add", "edit", "retire"]); s.add_argument("id", nargs="?"); s.add_argument("text", nargs="*"); s.add_argument("--section"); s.set_defaults(f=f)
     s = sp.add_parser("lint"); s.add_argument("--quiet", action="store_true", help="errors only"); s.set_defaults(f=cmd_lint)
     a = ap.parse_args(); a.f(a)
 

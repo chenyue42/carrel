@@ -4,14 +4,21 @@
   bin/km-fetch arxiv <id>  --area A/B --title "T" [--tags a,b]     paper: HTML text -> original.md, PDF -> paper.pdf
   bin/km-fetch html  <url> --area A/B --title "T" [--tags a,b]     web page: stripped text -> original.md
   bin/km-fetch raw   <url> --area A/B --title "T" [--tags a,b]     raw file (e.g. a README) -> original.md
+  bin/km-fetch eprint <year/num> --area A/B --title "T" [--tags]   IACR ePrint: PDF -> original.pdf, stdlib text -> text.md beside it
+  bin/km-fetch pdf   <url> --area A/B --title "T" [--tags a,b]     any PDF (venue or author copy): -> original.pdf + text.md
+
+Since 2026-10, eprint.iacr.org answers scripted PDF requests with a Cloudflare challenge (HTTP 403),
+and the ePrint MCP server makes the same request. For an ePrint paper, use an arXiv, venue (USENIX,
+NDSS, PoPETs) or author copy with `pdf`; if none exists, ask the user to download it into inbox/.
+Never route around the block through a web archive (user's decision, 2026-10-08).
   bin/km-fetch manifest <file.json>                                 many items: [{"title":..,"spec":[kind,ref,area,title,tags]},..]
 
 Prints the new item directory. summary.md is left as a stub for the master or a librarian to write,
-then run bin/km digest. Uses only the Python stdlib."""
+then run bin/km digest. Uses only the Python stdlib (no pip on this machine)."""
 import sys, os, re, subprocess, urllib.request, html
 from html.parser import HTMLParser
 ROOT=os.path.dirname(os.path.dirname(os.path.abspath(__file__))); DL=os.path.join(ROOT,".cache","fetch"); os.makedirs(DL, exist_ok=True)
-UA={"User-Agent":"Mozilla/5.0 (X11; Linux x86_64) carrel-fetch/1.0"}
+UA={"User-Agent":"Mozilla/5.0 (X11; Linux x86_64) carrel/1.0"}
 
 def get(url, timeout=60):
     req=urllib.request.Request(url, headers=UA)
@@ -52,7 +59,7 @@ def arxiv_text(aid):
     b=get(f"https://arxiv.org/abs/{aid}"); return "[ABSTRACT PAGE ONLY — full text is in paper.pdf next to this file]\n\n"+to_text(b), f"https://arxiv.org/abs/{aid}"
 
 def km_add(path, area, title, tags, source):
-    r=subprocess.run([ROOT+"/bin/km","add",path,"--area",area,"--title",title,"--tags",tags,"--source",source,"--ext","md"],capture_output=True,text=True,cwd=ROOT)
+    r=subprocess.run([ROOT+"/bin/km","add",path,"--area",area,"--title",title,"--tags",tags,"--source",source,"--ext",path.rsplit(".",1)[-1]],capture_output=True,text=True,cwd=ROOT)
     if r.returncode: print(r.stdout,r.stderr); sys.exit(1)
     return r.stdout.strip().splitlines()[-1]
 
@@ -67,6 +74,18 @@ def do(kind, ref, area, title, tags):
     elif kind=="html":
         b=get(ref); txt=to_text(b); tp=f"{DL}/{key}.md"; open(tp,"w").write(f"# {title}\n\nsource: {ref}\n\n"+txt)
         d=km_add(tp,area,title,tags,ref)
+    elif kind in ("eprint","pdf"):
+        if kind=="eprint": ref=ref.strip("/"); url=f"https://eprint.iacr.org/{ref}.pdf"; src=f"https://eprint.iacr.org/{ref}"
+        else: url=src=ref
+        try: b=get(url)
+        except Exception as e: b=str(e).encode()
+        if not b.startswith(b"%PDF"):
+            sys.exit(f"  not a PDF from {url} ({b[:60]!r}); the site blocks scripts. Use an arXiv, venue or author copy "
+                     "with `km-fetch pdf <url>`, or ask the user to download it into inbox/.")
+        pp=f"{DL}/{key}.pdf"; open(pp,"wb").write(b)
+        d=km_add(pp,area,title,tags,src)
+        r=subprocess.run([ROOT+"/bin/km-pdftext",d+"/original.pdf",d+"/text.md"],capture_output=True,text=True)
+        print("  text.md" if r.returncode==0 else f"  pdftext failed: {r.stderr[:200]}")
     elif kind=="raw":
         b=get(ref).decode("utf-8","replace"); tp=f"{DL}/{key}.md"; open(tp,"w").write(f"# {title}\n\nsource: {ref}\n\n"+b)
         d=km_add(tp,area,title,tags,ref)
@@ -75,7 +94,7 @@ def do(kind, ref, area, title, tags):
 if __name__=="__main__":
     import json, argparse
     if len(sys.argv)>1 and sys.argv[1]!="manifest":
-        ap=argparse.ArgumentParser(); ap.add_argument("kind",choices=["arxiv","html","raw"]); ap.add_argument("ref")
+        ap=argparse.ArgumentParser(); ap.add_argument("kind",choices=["arxiv","html","raw","eprint","pdf"]); ap.add_argument("ref")
         ap.add_argument("--area",required=True); ap.add_argument("--title",required=True); ap.add_argument("--tags",default="")
         a=ap.parse_args(); do(a.kind,a.ref,a.area,a.title,a.tags); sys.exit(0)
     if len(sys.argv)<3: print(__doc__); sys.exit(1)

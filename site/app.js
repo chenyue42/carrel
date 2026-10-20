@@ -255,7 +255,8 @@
     tab = tab || "summary";
     const base = `#/item/${id}`;
     const orig = it.files.find((f) => f.name.startsWith("original."));
-    const tabs = [["summary", "Summary"], ["original", "Original"], ["files", `Files (${it.files.length})`]]
+    const study = it.files.find((f) => f.name === "study.md");
+    const tabs = [["summary", "Summary"], ...(study ? [["study", "Study"]] : []), ["original", "Original"], ["files", `Files (${it.files.length})`]]
       .map(([k, label]) => `<a href="${base}${k === "summary" ? "" : "/" + k}" class="${k === tab ? "active" : ""}">${label}</a>`).join("");
     main.innerHTML = `${crumbs(it.area, id)}
       <h1>${mathText(it.title)}</h1>
@@ -276,12 +277,12 @@
           `<li><a href="${enc(it.dir)}/${encodeURIComponent(f.name)}" target="_blank" rel="noopener">${esc(f.name)}</a><span class="muted">${f.skipped ? "too large for the site" : fmtSize(f.size)}</span></li>`).join("")}</ul>`;
         return;
       }
-      const f = tab === "original" ? orig : it.files.find((x) => x.name === "summary.md");
+      const f = tab === "original" ? orig : tab === "study" ? study : it.files.find((x) => x.name === "summary.md");
       if (!f) { body.innerHTML = `<p class="muted">No ${tab} file.</p>`; return; }
       const url = `${enc(it.dir)}/${encodeURIComponent(f.name)}`;
       if (/\.(md|markdown)$/i.test(f.name)) {
         let t = await fetchText(url);
-        if (tab === "summary") t = stripFm(t);
+        if (tab === "summary" || tab === "study") t = stripFm(t);
         const box = renderMd(t);
         body.replaceChildren(box);
         buildToc(box);

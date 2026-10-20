@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""km-upgrade — copy the framework files of a newer carrel checkout into this library.
+
+Usage
+  bin/km-upgrade PATH_TO_CARREL [--dry-run]
+
+The framework is the rules in AGENTS.md, the adapters, the skills, the tools, the site viewer and the docs.
+Everything that belongs to one library stays untouched: LOCAL.md, STYLE.md, PLAYBOOK.md, DIGEST.md,
+knowledge/, inbox/ and README.md. Review the result with `git diff` and commit it like any other change.
+"""
+import os, sys, shutil, filecmp
+
+FRAMEWORK = [
+    "AGENTS.md", "CLAUDE.md", "GEMINI.md",
+    "agents/librarian.md", ".agents/skills", ".claude/agents", ".claude/skills", ".claude/settings.json",
+    "bin", "site", "docs/design.md", "docs/adapters.md", "docs/publishing.md",
+    ".github/workflows/deploy-site.yml", "bench/README.md",
+]
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def files_under(base, rel):
+    p = os.path.join(base, rel)
+    if os.path.isfile(p): return [rel]
+    out = []
+    for dp, dns, fns in os.walk(p):
+        dns[:] = [d for d in dns if d != "__pycache__"]
+        out += [os.path.relpath(os.path.join(dp, f), base) for f in fns]
+    return out
+
+def main(argv):
+    args = [a for a in argv if not a.startswith("--")]
+    if not args: sys.exit(__doc__)
+    src = os.path.abspath(args[0]); dry = "--dry-run" in argv
+    if not os.path.isfile(os.path.join(src, "AGENTS.md")) or not os.path.isfile(os.path.join(src, "bin", "km")):
+        sys.exit(f"{src} does not look like a carrel checkout")
+    changed = []
+    for rel in FRAMEWORK:
+        for f in files_under(src, rel):
+            s, d = os.path.join(src, f), os.path.join(ROOT, f)
+            if os.path.exists(d) and filecmp.cmp(s, d, shallow=False): continue
+            changed.append(("new" if not os.path.exists(d) else "updated", f))
+            if not dry:
+                os.makedirs(os.path.dirname(d), exist_ok=True); shutil.copy2(s, d)
+    for kind, f in changed: print(f"{kind:8} {f}")
+    print(f"{len(changed)} framework files {'would change' if dry else 'changed'}; library files untouched."
+          + ("" if dry or not changed else " Review with git diff, run bin/km lint, then commit."))
+
+if __name__ == "__main__": main(sys.argv[1:])

@@ -1,4 +1,4 @@
-# Publishing the library as a private website
+# Private website
 
 Optional. The library is plain files, so any static host works; this is the
 recipe the tools automate: a **private GitHub repo** mirrors the library, a
@@ -8,8 +8,7 @@ email-OTP login in front of it so only the addresses you list can open it.
 
 ## Keys
 
-Create `~/.config/carrel/secrets.env` (or point `CARREL_SECRETS` at another
-path), `chmod 600`, never committed:
+Create `~/.config/LIBRARY/secrets.env`, where LIBRARY is the name of the library's folder. You can point `CARREL_SECRETS` at another path instead. Run `chmod 600` on it and never commit it. It holds these keys.
 
 ```
 GITHUB_TOKEN=            fine-grained PAT: Administration RW (to create the repo), Contents RW, Secrets RW, Variables RW

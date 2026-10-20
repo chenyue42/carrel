@@ -6,13 +6,13 @@
                           Cloudflare Access login in front of the site, then push main
   bin/site-setup status   show the latest Cloudflare deployments and whether HEAD is live
 
-Reads $CARREL_SECRETS or ~/.config/carrel/secrets.env (chmod 600, never committed). Every step is idempotent.
+Reads $CARREL_SECRETS or ~/.config/<library folder name>/secrets.env (chmod 600, never committed). Every step is idempotent.
 Keys: GITHUB_TOKEN, GITHUB_REPO, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, CF_PAGES_PROJECT, ACCESS_EMAILS (see docs/publishing.md).
 """
 import os, sys, json, shutil, subprocess, urllib.request, urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SECRETS = os.path.expanduser(os.environ.get("CARREL_SECRETS", "~/.config/carrel/secrets.env"))
+SECRETS = os.path.expanduser(os.environ.get("CARREL_SECRETS", f"~/.config/{os.path.basename(ROOT)}/secrets.env"))
 GH = shutil.which("gh") or os.path.expanduser("~/.local/bin/gh")
 CF = "https://api.cloudflare.com/client/v4"
 
