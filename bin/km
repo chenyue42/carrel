@@ -120,10 +120,15 @@ def items(area=None):
     out = []
     for p in glob.glob(os.path.join(base, "**", "summary.md"), recursive=True):
         fm, _ = read_fm(p)
+        if "id" not in fm: continue  # half-written by a parallel librarian; km lint reports it
         d = os.path.dirname(p)
         fm["_dir"] = d; fm["_area"] = os.path.relpath(os.path.dirname(d), KB)
         out.append(fm)
     return sorted(out, key=lambda i: int(i.get("id", 0)))
+
+def items_without_id():
+    """summary.md files whose frontmatter has no id (being written, or broken)"""
+    return [os.path.relpath(p, ROOT) for p in glob.glob(os.path.join(KB, "**", "summary.md"), recursive=True) if "id" not in read_fm(p)[0]]
 
 def areas():
     """all directories under KB that are not items (excluding KB itself)"""
@@ -470,6 +475,7 @@ def cmd_lint(a):
     """health check: TODOs, missing ABOUT, broken/absent links, orphans, duplicates, long summaries, edited sources, budgets"""
     all_items = items(); byid = {i["id"]: i for i in all_items}; out, inn = link_graph(all_items)
     errs, warns, long = [], [], []; top = f"{max_id_ever():04d}"
+    errs += [f"{p} has no id in its frontmatter" for p in items_without_id()]
     for i in all_items:
         p = os.path.join(i["_dir"], "summary.md"); fm, body = read_fm(p)
         if not i.get("digest") or i["digest"].startswith("TODO"): errs.append(f"{i['id']} digest is TODO")

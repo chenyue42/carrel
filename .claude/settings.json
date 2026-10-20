@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "echo '[carrel] compaction: knowledge not yet in knowledge/ is about to be lost; the digest will be re-injected afterwards.' >&2"
+            "command": "echo 'compaction: anything not yet filed in knowledge/ is about to be lost; the session header comes back afterwards.' >&2"
           }
         ]
       }
