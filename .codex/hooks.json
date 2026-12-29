@@ -1,0 +1,40 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec python3 .codex/library_hook.py SessionStart'",
+            "statusMessage": "Loading the library digest, playbook and style",
+            "additionalContextLimit": 60000
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec python3 .codex/library_hook.py UserPromptSubmit'",
+            "statusMessage": "Checking the library ledger",
+            "additionalContextLimit": 4000
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "manual|auto",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'cd \"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\" && exec python3 .codex/library_hook.py PreCompact'"
+          }
+        ]
+      }
+    ]
+  }
+}

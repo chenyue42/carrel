@@ -5,7 +5,7 @@ carrel is a file layout, a few stdlib Python tools and a set of rules in `AGENTS
 | Host | Rules file | Session header | Helpers |
 |---|---|---|---|
 | Claude Code | `CLAUDE.md`, which imports `AGENTS.md` | hooks in `.claude/settings.json` | `.claude/agents/librarian.md`, with an explicit `model` |
-| OpenAI Codex CLI | `AGENTS.md` natively | the agent runs `bin/km-header start` itself | varies by version, else the agent files items itself |
+| OpenAI Codex CLI | `AGENTS.md` natively | hooks in `.codex/hooks.json` on v0.180.0 | custom agents where available, or the agent itself |
 | Cursor | `AGENTS.md` natively | the agent runs it itself | background agents, or the agent itself |
 | GitHub Copilot | `AGENTS.md` natively | the agent runs it itself | the agent itself |
 | Gemini CLI | `GEMINI.md`, which imports `AGENTS.md` | the agent runs it itself | the agent itself |
@@ -17,6 +17,10 @@ Where a host has no hooks, `AGENTS.md` already tells the agent to run `bin/km-he
 ## Hooks
 
 If your host runs hooks, wire two commands. At session start, resume and after a compaction, run `bin/km-header start`. Before each prompt, run `bin/km-header turn`. Both print plain text and exit 0. If your host can run only one hook, use the start one.
+
+The Codex adapter in `.codex/library_hook.py` formats the same headers as JSON. It also sends a warning before compaction. Review the three project hooks in Codex with `/hooks`. Hosts without automatic hooks can call the same two header commands from the rules in `AGENTS.md`.
+
+Open the same library directory in each host to continue with its saved knowledge and rules. Each host manages its own chat history.
 
 ## Model tiers
 
@@ -34,7 +38,7 @@ Then open the folder with your agent and start talking. The seed library holds o
 
 ## Upgrading a library
 
-The framework files and the library's own files never overlap, so an upgrade is a copy. Check out the newer carrel somewhere, then run `bin/km-upgrade PATH_TO_CARREL` inside your library. It replaces `AGENTS.md`, the adapters, the skills, the tools, the viewer and these docs. It never touches `LOCAL.md`, `STYLE.md`, `PLAYBOOK.md`, `knowledge/` or `inbox/`. Review the change with `git diff`, run `bin/km lint`, and commit. Pass `--dry-run` first to see the list.
+The framework files and the library's own files never overlap, so an upgrade is a copy. Check out the newer carrel somewhere, then run `bin/km-upgrade PATH_TO_CARREL` inside your library. It replaces `AGENTS.md`, the adapters, the skills, the tools, the viewer and these docs. It copies the shared Codex hook files individually, so library settings in `.codex/config.toml` and `.codex/agents/` stay in place. It never touches `LOCAL.md`, `STYLE.md`, `PLAYBOOK.md`, `knowledge/` or `inbox/`. Review the change with `git diff`, run `bin/km lint`, and commit. Pass `--dry-run` first to see the list.
 
 ## An existing folder of notes
 

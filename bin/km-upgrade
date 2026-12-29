@@ -13,6 +13,7 @@ import os, sys, shutil, filecmp
 FRAMEWORK = [
     "AGENTS.md", "CLAUDE.md", "GEMINI.md",
     "agents/librarian.md", ".agents/skills", ".claude/agents", ".claude/skills", ".claude/settings.json",
+    ".codex/hooks.json", ".codex/library_hook.py",
     "bin", "site", "docs/design.md", "docs/adapters.md", "docs/publishing.md",
     ".github/workflows/deploy-site.yml", "bench/README.md",
 ]
